@@ -3,8 +3,31 @@ import binascii
 import re
 from urllib.parse import quote
 
-from PySide6.QtCore import QMimeData
-from PySide6.QtGui import QFont, QTextCursor, QTextDocument, QTextDocumentFragment
+from PySide6.QtCore import QBuffer, QIODevice, QMimeData
+from PySide6.QtGui import QFont, QImage, QTextCursor, QTextDocument, QTextDocumentFragment
+
+
+PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+
+def image_as_png(image):
+    buffer = QBuffer()
+    if not image.isNull() and buffer.open(QIODevice.OpenModeFlag.WriteOnly) and image.save(buffer, "PNG"):
+        return bytes(buffer.data())
+    return b""
+
+
+def embedded_png(source):
+    match = re.fullmatch(r"data:image/[a-z0-9.+-]+;base64,([A-Za-z0-9+/=]+)", source, re.IGNORECASE)
+    if match is None:
+        return b""
+    try:
+        data = base64.b64decode(match[1], validate=True)
+    except binascii.Error:
+        return b""
+    if len(data) >= 24 and data.startswith(PNG_HEADER):
+        return data
+    return image_as_png(QImage.fromData(data))
 
 
 def escape_rtf(text):
@@ -41,20 +64,15 @@ def selection_rtf(cursor):
             fmt = fragment.charFormat()
             if fmt.isImageFormat():
                 image = fmt.toImageFormat()
-                match = re.fullmatch(r"data:image/png;base64,([A-Za-z0-9+/=]+)", image.name())
-                if match:
-                    try:
-                        png = base64.b64decode(match[1], validate=True)
-                    except binascii.Error:
-                        png = b""
-                    if len(png) >= 24 and png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
-                        width = int.from_bytes(png[16:20], "big")
-                        height = int.from_bytes(png[20:24], "big")
-                        parts.append(
-                            f"{{\\pict\\pngblip\\picw{width}\\pich{height}"
-                            f"\\picwgoal{round((image.width() or width) * 15)}"
-                            f"\\pichgoal{round((image.height() or height) * 15)} {png.hex()}}}"
-                        )
+                png = embedded_png(image.name())
+                if png:
+                    width = int.from_bytes(png[16:20], "big")
+                    height = int.from_bytes(png[20:24], "big")
+                    parts.append(
+                        f"{{\\pict\\pngblip\\picw{width}\\pich{height}"
+                        f"\\picwgoal{round((image.width() or width) * 15)}"
+                        f"\\pichgoal{round((image.height() or height) * 15)} {png.hex()}}}"
+                    )
             else:
                 body = escape_rtf(fragment.text())
                 if fmt.fontWeight() >= QFont.Weight.Bold:

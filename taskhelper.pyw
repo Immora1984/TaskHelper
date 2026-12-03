@@ -9,7 +9,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 
 from PySide6.QtCore import (
-    QAbstractNativeEventFilter, QBuffer, QEvent, QIODevice, QLibraryInfo, QLockFile,
+    QAbstractNativeEventFilter, QEvent, QLibraryInfo, QLockFile,
     QObject, QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
 )
 from PySide6.QtGui import (
@@ -23,14 +23,16 @@ from PySide6.QtWidgets import (
     QStyle, QSystemTrayIcon, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from storage import TemplateStore
-from rich_clipboard import clipboard_data
+from storage import BACKUP_FILENAME, TemplateStore
+from rich_clipboard import clipboard_data, image_as_png
 from onboarding import FirstRun, Tutorial
+from updater import READY_ENV
 
 
 ROOT = Path(__file__).resolve().parent
 HOTKEY_ID = 1
 PREVIEW_COPY_FORMAT = "application/x-taskhelper-preview-selection"
+BACKUP_DELAY_MS = 3000
 FOLDER_ROLE = Qt.ItemDataRole.UserRole
 TEMPLATE_ROLE = Qt.ItemDataRole.UserRole + 1
 STYLE = """
@@ -101,17 +103,28 @@ def apply_theme(app, dark):
     app.setStyleSheet(STYLE + DARK_STYLE if dark else STYLE)
 
 
-def add_theme_action(menu, app, settings):
+def add_theme_action(menu, app, settings, windows):
     action = menu.addAction("Тёмная тема")
-    action.setCheckable(True)
-    action.setChecked(settings.value("darkTheme", False, type=bool))
+    checkmark = outline_icon(((4, 10), (8, 14), (16, 6)), color="#f1f5ff")
+    action.setIconVisibleInMenu(True)
+
+    def show_checkmark(dark):
+        action.setIcon(checkmark if dark else QIcon())
+
+    show_checkmark(settings.value("darkTheme", False, type=bool))
 
     def update(dark):
+        if settings.value("darkTheme", False, type=bool) == dark:
+            return
         apply_theme(app, dark)
+        show_checkmark(dark)
         settings.setValue("darkTheme", dark)
         settings.sync()
+        if windows.onboarding is not None:
+            windows.onboarding.select_theme(dark)
 
-    action.toggled.connect(update)
+    action.triggered.connect(lambda: update(not settings.value("darkTheme", False, type=bool)))
+    windows.theme_requested.connect(update)
     return action
 
 
@@ -169,13 +182,13 @@ class Prompt(QDialog):
         return name, accepted
 
 
-def line_icon(outline):
+def line_icon(outline, color="#607bd4"):
     pixmap = QPixmap(40, 40)
     pixmap.fill(Qt.GlobalColor.transparent)
     pixmap.setDevicePixelRatio(2)
     with QPainter(pixmap) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor("#607bd4"), 1.65)
+        pen = QPen(QColor(color), 1.65)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -183,13 +196,13 @@ def line_icon(outline):
     return QIcon(pixmap)
 
 
-def outline_icon(*strokes):
+def outline_icon(*strokes, color="#607bd4"):
     outline = QPainterPath()
     for (x, y), *points in strokes:
         outline.moveTo(x, y)
         for x, y in points:
             outline.lineTo(x, y)
-    return line_icon(outline)
+    return line_icon(outline, color)
 
 
 def home_icon():
@@ -273,13 +286,10 @@ class RichText(QTextEdit):
         self.press_position = None
 
     def insert_image(self, image):
-        if image.isNull():
+        png = image_as_png(image)
+        if not png:
             return False
-        buffer = QBuffer()
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-        if not image.save(buffer, "PNG"):
-            return False
-        source = "data:image/png;base64," + base64.b64encode(buffer.data().data()).decode("ascii")
+        source = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
         self.document().addResource(self.document().ResourceType.ImageResource, QUrl(source), image)
         fmt = QTextImageFormat()
         fmt.setName(source)
@@ -292,6 +302,8 @@ class RichText(QTextEdit):
     def insertFromMimeData(self, source):
         if source.hasImage() and not source.hasHtml():
             image = source.imageData()
+            if isinstance(image, QPixmap):
+                image = image.toImage()
             if isinstance(image, QImage) and self.insert_image(image):
                 return
         super().insertFromMimeData(source)
@@ -1097,15 +1109,26 @@ class Home(QDialog):
         if not file:
             return
         try:
-            added, renamed = self.store.import_json(Path(file))
+            data = self.store.prepare_import(Path(file))
+            if data.backup and self.store.has_templates():
+                dialog = Prompt(
+                    self, "Импорт резервной копии",
+                    f"Шаблонов в копии: {len(data.templates)}. Уже имеющиеся одинаковые шаблоны будут пропущены. "
+                    "При совпадении названия и разном содержимом импортированный шаблон получит номер.",
+                )
+                dialog.add_action("Отмена", QDialog.DialogCode.Rejected, default=True)
+                dialog.add_action("Импортировать", QDialog.DialogCode.Accepted)
+                if dialog.run() != QDialog.DialogCode.Accepted:
+                    return
+            result = self.store.import_data(data)
         except (OSError, ValueError, SQLiteError) as error:
             Prompt.inform(self, "Ошибка импорта", str(error))
             return
         self.changed()
-        Prompt.inform(
-            self, "Импорт шаблонов",
-            f"Успешно импортировано!\n\nДобавлено: {added}. Переименовано при совпадении: {renamed}.",
-        )
+        summary = f"Добавлено: {result.added}. Переименовано при совпадении: {result.renamed}."
+        if data.backup:
+            summary += f" Пропущено одинаковых: {result.skipped}."
+        Prompt.inform(self, "Импорт шаблонов", f"Успешно импортировано!\n\n{summary}")
 
     def export_templates(self):
         file, _ = QFileDialog.getSaveFileName(
@@ -1196,10 +1219,13 @@ class AppWindows(QObject):
         self.trash = Trash(store, self.home.restore, self.home.clear_last_deleted)
         self.onboarding = None
         self.tutorial = None
-        self.tutorial_after_editor = None
         self.active = None
         self.history = []
         self.history_index = -1
+        self.backup_dirty = False
+        self.backup_error = ""
+        self.backup_timer = QTimer(self, singleShot=True, interval=BACKUP_DELAY_MS)
+        self.backup_timer.timeout.connect(self.save_scheduled_backup)
         self.set_taskbar_window(self.search, maximize=True)
         self.set_taskbar_window(self.home, maximize=True)
         self.set_taskbar_window(self.trash)
@@ -1273,7 +1299,7 @@ class AppWindows(QObject):
             self.trash.refresh()
         elif kind == "onboarding":
             window = self.onboarding
-        elif kind == "tutorial":
+        elif kind in ("intro", "tutorial"):
             window = self.tutorial
         elif same_window:
             window = self.active
@@ -1302,7 +1328,7 @@ class AppWindows(QObject):
         index = self.history_index + step
         while 0 <= index < len(self.history):
             route = self.history[index]
-            if route[0] == "onboarding" and self.onboarding_complete():
+            if route[0] in ("intro", "onboarding") and self.onboarding_complete():
                 index += step
                 continue
             if route[0] != "editor" or route[1] is None or self.store.info(route[1]) is not None:
@@ -1327,17 +1353,26 @@ class AppWindows(QObject):
     def show_first_run(self):
         if self.onboarding_complete():
             return
-        self.onboarding = FirstRun(self.settings.value("darkTheme", False, type=bool))
+        self.show_tutorial("intro")
+
+    def show_onboarding(self):
+        self.onboarding = FirstRun(
+            self.settings.value("darkTheme", False, type=bool),
+            self.settings.value("backupDirectory", "", type=str),
+        )
         self.set_taskbar_window(self.onboarding)
         self.onboarding.theme_changed.connect(self.theme_requested)
+        self.onboarding.backup_requested.connect(self.choose_onboarding_backup)
         self.onboarding.completed.connect(self.finish_onboarding)
         self.navigate(("onboarding", None, None))
 
+    def choose_onboarding_backup(self):
+        directory = self.choose_backup_directory(self.onboarding)
+        if directory is not None:
+            self.onboarding.set_backup_directory(directory)
+
     def finish_onboarding(self, action):
         self.complete_onboarding()
-        if action == "tutorial":
-            self.show_training()
-            return
         self.show_home()
         if action == "import":
             self.home.import_templates()
@@ -1345,20 +1380,25 @@ class AppWindows(QObject):
             self.home.create_folder()
         elif action == "template":
             self.edit()
-            self.tutorial_after_editor = self.active
-            return
-        if action != "skip":
-            self.show_training()
 
     def show_training(self):
+        self.show_tutorial("tutorial")
+
+    def show_tutorial(self, kind):
         if QApplication.activeModalWidget() is not None:
             return
         if self.tutorial is None:
             self.tutorial = Tutorial()
             self.set_taskbar_window(self.tutorial)
-            self.tutorial.completed.connect(self.show_home)
+            self.tutorial.completed.connect(self.finish_training)
         self.tutorial.show_step(0)
-        self.navigate(("tutorial", None, None))
+        self.navigate((kind, None, None))
+
+    def finish_training(self):
+        if self.history_index >= 0 and self.history[self.history_index][0] == "intro" and not self.onboarding_complete():
+            self.show_onboarding()
+        else:
+            self.show_home()
 
     def show_trash(self):
         self.navigate(("trash", None, None))
@@ -1382,28 +1422,100 @@ class AppWindows(QObject):
 
     def finish_edit(self, editor):
         editor.deleteLater()
-        start_tutorial = self.tutorial_after_editor is editor
-        if start_tutorial:
-            self.tutorial_after_editor = None
         if self.active is editor:
             self.active = None
-            if start_tutorial:
-                self.show_training()
-            else:
-                self.show_home()
+            self.show_home()
 
     def refresh(self):
         self.home.refresh()
         self.search.preview_id = -1
         if self.search.isVisible():
             self.search.refresh()
+        self.backup_dirty = True
+        if self.settings.value("backupDirectory", "", type=str):
+            self.backup_timer.start()
+
+    def save_scheduled_backup(self):
+        directory = self.settings.value("backupDirectory", "", type=str)
+        if directory and self.backup_dirty:
+            self.write_backup(Path(directory), report_error=False)
+
+    def show_backup_settings(self):
+        if QApplication.activeModalWidget() is not None:
+            return
+        directory = self.settings.value("backupDirectory", "", type=str)
+        if directory:
+            message = (
+                f"Файл резервной копии:\n{Path(directory) / BACKUP_FILENAME}\n\n"
+                "Копия обновляется после изменений и при выходе. Сохраняются две предыдущие версии."
+            )
+            if self.backup_error:
+                message += f"\n\nПоследняя запись не удалась:\n{self.backup_error}"
+        else:
+            message = "Выберите папку для резервных копий. TaskHelper будет обновлять JSON после изменений и при выходе."
+        parent = self.active if self.active is not None and self.active.isVisible() and not self.active.isMinimized() else None
+        dialog = Prompt(parent, "Резервная копия", message)
+        disable = 2
+        if directory:
+            dialog.add_action("Отключить резервное копирование", disable)
+        dialog.add_action("Закрыть", QDialog.DialogCode.Rejected)
+        dialog.add_action("Выбрать папку", QDialog.DialogCode.Accepted, default=True)
+        choice = dialog.run()
+        if choice == disable:
+            self.settings.remove("backupDirectory")
+            self.settings.sync()
+            self.backup_timer.stop()
+            self.backup_error = ""
+        elif choice == QDialog.DialogCode.Accepted:
+            self.choose_backup_directory(parent)
+
+    def choose_backup_directory(self, parent):
+        directory = self.settings.value("backupDirectory", "", type=str)
+        selected = QFileDialog.getExistingDirectory(parent, "Папка для резервной копии", directory)
+        if selected and self.write_backup(Path(selected)):
+            self.settings.setValue("backupDirectory", selected)
+            self.settings.sync()
+            return selected
+        return None
+
+    def write_backup(self, directory, report_error=True):
+        try:
+            preserve = not self.backup_dirty and not self.store.has_templates() and not self.store.folders()
+            self.store.backup_json(directory, preserve_existing=preserve)
+        except (OSError, ValueError, SQLiteError) as error:
+            self.backup_error = str(error)
+            if report_error:
+                Prompt.inform(
+                    self.active if self.active is not None and self.active.isVisible() else None,
+                    "Резервная копия",
+                    f"Не удалось сохранить резервную копию. Проверьте доступ к папке или выберите другую в меню трея.\n\n{error}",
+                )
+            return False
+        self.backup_dirty = False
+        self.backup_error = ""
+        return True
 
     def quit(self):
-        if self.leave():
-            QApplication.quit()
+        if not self.leave():
+            return
+        directory = self.settings.value("backupDirectory", "", type=str)
+        if directory and not self.write_backup(Path(directory)):
+            self.show_home()
+            return
+        self.backup_timer.stop()
+        QApplication.quit()
 
 
 def main():
+    ready_file = os.environ.get(READY_ENV)
+
+    def signal_ready():
+        if ready_file:
+            try:
+                Path(ready_file).touch()
+            except OSError:
+                pass
+
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Immora1984.TaskHelper")
     app = QApplication(sys.argv)
     app.setApplicationName("TaskHelper")
@@ -1427,6 +1539,7 @@ def main():
             socket.connectToServer(instance_name)
             if socket.waitForConnected(1200):
                 socket.disconnectFromServer()
+                signal_ready()
                 return 0
             Prompt.inform(None, "TaskHelper", "TaskHelper уже запущен или папка данных недоступна.")
             return 1
@@ -1457,12 +1570,9 @@ def main():
     tray.setToolTip("TaskHelper")
     menu = QMenu()
     menu.addAction("Главная", windows.show_home)
-    theme_action = add_theme_action(menu, app, settings)
-    windows.theme_requested.connect(theme_action.setChecked)
-    theme_action.toggled.connect(
-        lambda dark: windows.onboarding.select_theme(dark) if windows.onboarding is not None else None
-    )
+    add_theme_action(menu, app, settings, windows)
     menu.addAction("Обучение", windows.show_training)
+    menu.addAction("Резервная копия", windows.show_backup_settings)
     menu.addSeparator()
     menu.addAction("Выход", windows.quit)
     tray.setContextMenu(menu)
@@ -1479,6 +1589,7 @@ def main():
     registered = user32.RegisterHotKey(None, HOTKEY_ID, 0x4002, 0x20)
     if not registered:
         tray.showMessage("TaskHelper", "Ctrl + пробел недоступно. Щёлкните по значку в трее, чтобы открыть поиск.")
+    QTimer.singleShot(0, signal_ready)
     QTimer.singleShot(0, windows.show_first_run)
     try:
         return app.exec()

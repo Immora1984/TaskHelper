@@ -1,14 +1,19 @@
+import filecmp
 import json
 import os
 import re
 import sqlite3
+import shutil
 import time
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import NamedTuple
 
 
 ALL_FOLDERS = object()
+BACKUP_FILENAME = "TaskHelper-backup.json"
+BACKUP_PREVIOUS = "TaskHelper-backup-previous.json"
+BACKUP_OLDER = "TaskHelper-backup-older.json"
 
 
 class DuplicateName(ValueError):
@@ -19,6 +24,18 @@ class Template(NamedTuple):
     id: int
     name: str
     folder_id: int | None
+
+
+class ImportData(NamedTuple):
+    folders: list
+    templates: list
+    backup: bool
+
+
+class ImportResult(NamedTuple):
+    added: int
+    renamed: int
+    skipped: int
 
 
 class TemplateStore:
@@ -181,18 +198,22 @@ class TemplateStore:
             self.db.execute("UPDATE contents SET html = ? WHERE id = ?", (html, previous))
             return previous
 
-    def _unique_name(self, name, folder_id, template_id=None):
+    def _unique_name(self, name, folder_id, template_id=None, same_content=None):
         candidate = name
         base = re.sub(r" \([2-9][0-9]*\)$| \(1[0-9]+\)$", "", name)
         suffix = 2
-        while self.db.execute(
-            """SELECT 1 FROM templates
-               WHERE COALESCE(folder_id, 0) = ? AND name_key = ? AND deleted_at IS NULL AND id IS NOT ?""",
-            (folder_id or 0, candidate.casefold(), template_id),
-        ).fetchone():
+        while True:
+            row = self.db.execute(
+                """SELECT id FROM templates
+                   WHERE COALESCE(folder_id, 0) = ? AND name_key = ? AND deleted_at IS NULL AND id IS NOT ?""",
+                (folder_id or 0, candidate.casefold(), template_id),
+            ).fetchone()
+            if row is None:
+                return candidate
+            if same_content is not None and self.get(row[0]) == same_content:
+                return None
             candidate = f"{base} ({suffix})"
             suffix += 1
-        return candidate
 
     def _place(self, template_id, name, folder_id):
         result = self.db.execute(
@@ -317,18 +338,26 @@ class TemplateStore:
             keys = {name.strip().casefold() for name in folders}
             if any(folder is not None and folder.strip().casefold() not in keys for _, _, folder in entries):
                 raise ValueError("В файле указан шаблон из неизвестной папки")
-            return folders, entries
+            return ImportData(folders, entries, document.get("backup") is True)
         if any(not name.strip() or not isinstance(html, str) for name, html in data):
             raise ValueError(message)
-        return [], [(name, html, None) for name, html in data]
+        return ImportData([], [(name, html, None) for name, html in data], False)
+
+    def prepare_import(self, path):
+        data = self._read_json(path)
+        if path.name.casefold() in (BACKUP_FILENAME.casefold(), BACKUP_PREVIOUS.casefold(), BACKUP_OLDER.casefold()):
+            return data._replace(backup=True)
+        return data
 
     def import_json(self, path):
-        data = self._read_json(path)
+        return self.import_data(self.prepare_import(path))
+
+    def import_data(self, data):
         with self.db:
             return self._import(*data)
 
-    def _import(self, folders, data):
-        added = renamed = 0
+    def _import(self, folders, data, backup=False):
+        added = renamed = skipped = 0
         folder_ids = {name.casefold(): folder_id for folder_id, name in self.folders()}
         for folder in folders:
             name = folder.strip()
@@ -338,11 +367,14 @@ class TemplateStore:
         for name, html, folder in data:
             name = name.strip()
             folder_id = folder_ids[folder.strip().casefold()] if folder is not None else None
-            unique_name = self._unique_name(name, folder_id)
+            unique_name = self._unique_name(name, folder_id, same_content=html if backup else None)
+            if unique_name is None:
+                skipped += 1
+                continue
             renamed += int(unique_name != name)
             self._insert(unique_name, html, folder_id)
             added += 1
-        return added, renamed
+        return ImportResult(added, renamed, skipped)
 
     def _insert(self, name, html, folder_id):
         row = self.db.execute(
@@ -362,16 +394,43 @@ class TemplateStore:
         )
         return row.lastrowid
 
-    def export_json(self, path):
+    def backup_json(self, directory, preserve_existing=False):
+        current = directory / BACKUP_FILENAME
+        if preserve_existing and current.is_file():
+            return
+        with TemporaryDirectory(prefix=".taskhelper-backup-", dir=directory) as temporary:
+            stage = Path(temporary)
+            snapshot = stage / BACKUP_FILENAME
+            self.export_json(snapshot, backup=True)
+            if current.is_file():
+                if filecmp.cmp(current, snapshot, shallow=False):
+                    return
+                previous = directory / BACKUP_PREVIOUS
+                if previous.is_file():
+                    self._rotate_backup(previous, stage / BACKUP_OLDER, directory / BACKUP_OLDER)
+                self._rotate_backup(current, stage / BACKUP_PREVIOUS, previous)
+            snapshot.replace(current)
+
+    @staticmethod
+    def _rotate_backup(source, staged, target):
+        with source.open("rb") as old, staged.open("wb") as copy:
+            shutil.copyfileobj(old, copy)
+            copy.flush()
+            os.fsync(copy.fileno())
+        staged.replace(target)
+
+    def export_json(self, path, backup=False):
         if path.resolve() == Path(self.db.execute("PRAGMA database_list").fetchone()[2]).resolve():
             raise ValueError("Выберите отдельный файл для экспорта")
         temp_path = None
         folders = [name for _, name in self.folders()]
+        structured = bool(folders) or backup
         try:
             with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as file:
                 temp_path = Path(file.name)
-                if folders:
-                    file.write('{"format":"TaskHelper/3","folders":')
+                if structured:
+                    file.write('{"format":"TaskHelper/3","backup":true,"folders":' if backup else
+                               '{"format":"TaskHelper/3","folders":')
                     json.dump(folders, file, ensure_ascii=False)
                     file.write(',"templates":[')
                 else:
@@ -384,14 +443,14 @@ class TemplateStore:
                 ):
                     file.write(separator)
                     file.write("  ")
-                    if folders:
+                    if structured:
                         json.dump({"name": name, "html": html, "folder": folder}, file, ensure_ascii=False)
                     else:
                         json.dump(name, file, ensure_ascii=False)
                         file.write(": ")
                         json.dump(html, file, ensure_ascii=False)
                     separator = ",\n"
-                file.write("\n]}\n" if folders else "\n}\n")
+                file.write("\n]}\n" if structured else "\n}\n")
                 file.flush()
                 os.fsync(file.fileno())
             temp_path.replace(path)

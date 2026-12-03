@@ -17,9 +17,10 @@ def heading():
 
 class FirstRun(QDialog):
     theme_changed = Signal(bool)
+    backup_requested = Signal()
     completed = Signal(str)
 
-    def __init__(self, dark):
+    def __init__(self, dark, backup_directory=""):
         super().__init__()
         self.setWindowTitle("TaskHelper · Первый запуск")
         self.resize(540, 360)
@@ -35,6 +36,18 @@ class FirstRun(QDialog):
         layout.addWidget(self.description)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
+
+        backup_page = QWidget()
+        backup_layout = QVBoxLayout(backup_page)
+        backup_layout.setContentsMargins(0, 0, 0, 0)
+        self.backup_path = QLabel(wordWrap=True)
+        self.backup_path.setTextFormat(Qt.TextFormat.PlainText)
+        choose_backup = QPushButton("Выбрать папку", autoDefault=False)
+        choose_backup.clicked.connect(self.backup_requested)
+        backup_layout.addWidget(self.backup_path)
+        backup_layout.addWidget(choose_backup, alignment=Qt.AlignmentFlag.AlignLeft)
+        backup_layout.addStretch()
+        self.pages.addWidget(backup_page)
 
         self.theme_choices = QButtonGroup(self)
         theme_page = QWidget()
@@ -59,7 +72,7 @@ class FirstRun(QDialog):
             ("import", "Импортировать шаблоны из файла JSON"),
             ("template", "Создать первый шаблон"),
             ("folder", "Создать первую папку"),
-            ("tutorial", "Открыть обучение"),
+            ("home", "Перейти в Главную"),
         )
         for index, (_, label) in enumerate(self.actions):
             button = QRadioButton(label)
@@ -73,7 +86,7 @@ class FirstRun(QDialog):
         skip = QPushButton("Пропустить настройку", autoDefault=False)
         skip.clicked.connect(self.reject)
         self.back = QPushButton("Назад", autoDefault=False)
-        self.back.clicked.connect(lambda: self.show_step(0))
+        self.back.clicked.connect(lambda: self.show_step(self.pages.currentIndex() - 1))
         self.next = QPushButton("Далее", default=True)
         self.next.clicked.connect(self.advance)
         buttons.addWidget(skip)
@@ -82,25 +95,39 @@ class FirstRun(QDialog):
         buttons.addWidget(self.next)
         layout.addLayout(buttons)
         self.rejected.connect(lambda: self.completed.emit("skip"))
+        self.set_backup_directory(backup_directory)
         self.show_step(0)
 
     def select_theme(self, dark):
         (self.dark if dark else self.light).setChecked(True)
 
+    def set_backup_directory(self, directory):
+        self.backup_directory = directory
+        self.backup_path.setText(directory or "Папка пока не выбрана")
+        if self.pages.currentIndex() == 0:
+            self.next.setText("Далее" if directory else "Продолжить без копии")
+
     def show_step(self, index):
-        self.pages.setCurrentIndex(index)
-        self.progress.setText(f"Шаг {index + 1} из 2")
-        self.title.setText("Оформление TaskHelper" if index == 0 else "Первый шаг с шаблонами")
-        self.description.setText(
-            "Выберите тему. Текст шаблонов в редакторе и предпросмотре всегда остаётся на светлом фоне."
-            if index == 0 else "Выберите, с чего начать. Обучение можно пропустить или открыть позже из трея."
+        steps = (
+            ("Резервная папка", "TaskHelper будет обновлять JSON с шаблонами после изменений и при полном выходе."),
+            ("Оформление TaskHelper", "Выберите тему. Текст шаблонов в редакторе и предпросмотре всегда остаётся на светлом фоне."),
+            ("Первый шаг с шаблонами", "Выберите, как заполнить коллекцию, или перейдите в «Главную»."),
         )
+        self.pages.setCurrentIndex(index)
+        self.progress.setText(f"Шаг {index + 1} из {len(steps)}")
+        title, description = steps[index]
+        self.title.setText(title)
+        self.description.setText(description)
         self.back.setVisible(index > 0)
-        self.next.setText("Далее" if index == 0 else "Продолжить")
+        if index == 0 and not self.backup_directory:
+            self.next.setText("Продолжить без копии")
+        else:
+            self.next.setText("Продолжить" if index == len(steps) - 1 else "Далее")
 
     def advance(self):
-        if self.pages.currentIndex() == 0:
-            self.show_step(1)
+        index = self.pages.currentIndex()
+        if index < self.pages.count() - 1:
+            self.show_step(index + 1)
         else:
             self.completed.emit(self.actions[self.action_choices.checkedId()][0])
 
@@ -131,8 +158,12 @@ class Tutorial(QDialog):
         ("Перенос коллекции",
          "Экспорт сохраняет активные шаблоны, папки, оформление и встроенные фото в JSON. Импорт добавляет их из файла. "
          "Коллекция хранится на этом компьютере."),
+        ("Резервная копия",
+         "Выберите папку при первом запуске или через пункт «Резервная копия» в трее. "
+         "TaskHelper обновляет файл TaskHelper-backup.json после изменений и перед полным выходом. "
+         "Он сохраняет две предыдущие версии. Для восстановления откройте нужный файл через «Импорт данных»."),
         ("Тема и повтор обучения",
-         "Галочка «Тёмная тема» в меню трея меняет оформление. Предпросмотр и редактор остаются светлыми. "
+         "Пункт «Тёмная тема» в меню трея меняет оформление. Предпросмотр и редактор остаются светлыми. "
          "Пункт «Обучение» открывает этот обзор снова."),
     )
 

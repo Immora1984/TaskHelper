@@ -23,6 +23,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "TaskHelper build failed." }
     Rename-Item -LiteralPath (Join-Path $assembly "app\app.exe") -NewName "TaskHelperApp.exe"
     Set-Content -LiteralPath (Join-Path $assembly "app\version.txt") -Value $Version -Encoding ascii
+    New-Item -ItemType File -Force -Path (Join-Path $assembly "app\startup-ready-v1") | Out-Null
 
     & $Python -m PyInstaller @common --onefile --name TaskHelper (Join-Path $PSScriptRoot "launcher.pyw")
     if ($LASTEXITCODE -ne 0) { throw "TaskHelper launcher build failed." }

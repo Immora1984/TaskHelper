@@ -5,13 +5,18 @@ import subprocess
 import sys
 import tkinter as tk
 import traceback
+import time
 from ctypes import wintypes
 from pathlib import Path
 from queue import Empty, Queue
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from tkinter import ttk
 
-from updater import DOWNLOAD_TIMEOUT, install_release, installed_apps, latest_release, prune_versions, version_key
+from updater import (
+    DOWNLOAD_TIMEOUT, FAILED_START, READY_ENV, STARTUP_PROTOCOL,
+    install_release, installed_apps, latest_release, prune_versions, version_key,
+)
 
 
 STARTUP_TIMEOUT = 4
@@ -48,25 +53,57 @@ def already_running(kernel, lock_path):
         kernel.CloseHandle(process)
 
 
-def start_app(command):
+def start_app(command, ready_file=None):
     kernel_api().SetDllDirectoryW(None)
     environment = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    environment.pop(READY_ENV, None)
+    if ready_file is not None:
+        environment[READY_ENV] = str(ready_file)
     return subprocess.Popen([str(argument) for argument in command], cwd=command[-1].parent, env=environment)
 
 
-def start_available(commands, verify_first=False):
-    for index, command in enumerate(commands):
+def verify_startup(command):
+    if not (command[0].parent / STARTUP_PROTOCOL).is_file():
         try:
-            process = start_app(command)
-            if verify_first and index == 0:
-                try:
-                    if process.wait(timeout=1.5) != 0:
-                        continue
-                except subprocess.TimeoutExpired:
-                    pass
+            return start_app(command).wait(timeout=2) == 0
+        except subprocess.TimeoutExpired:
             return True
-        except OSError:
-            continue
+    with TemporaryDirectory(
+        prefix="startup-", dir=command[0].parent.parent, ignore_cleanup_errors=True,
+    ) as directory:
+        ready = Path(directory) / "ready"
+        process = start_app(command, ready)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if ready.is_file():
+                return True
+            if process.poll() is not None:
+                return ready.is_file()
+            time.sleep(.05)
+        process.terminate()
+        process.wait(timeout=5)
+        return False
+
+
+def start_available(commands, cache):
+    for command in commands:
+        cached = command[0].parent.parent == cache
+        try:
+            if cached:
+                if verify_startup(command):
+                    return True
+                failure = RuntimeError(f"Не запустилась версия {command[0].parent.name}")
+            else:
+                start_app(command)
+                return True
+        except (OSError, subprocess.SubprocessError) as error:
+            failure = error
+        record_update_error(cache.parent, failure)
+        if cached:
+            try:
+                (command[0].parent / FAILED_START).touch()
+            except OSError:
+                pass
     ctypes.windll.user32.MessageBoxW(
         None, "Не удалось запустить TaskHelper. Распакуйте архив программы целиком.", "TaskHelper", 0x10,
     )
@@ -104,7 +141,7 @@ def update_with_progress(release, cache, commands):
         window = tk.Tk()
     except tk.TclError as error:
         record_update_error(cache.parent, error)
-        return start_available(commands)
+        return start_available(commands, cache)
     window.title("TaskHelper")
     window.resizable(False, False)
     window.geometry(
@@ -125,7 +162,7 @@ def update_with_progress(release, cache, commands):
         if started is None:
             cancelled.set()
             window.withdraw()
-            started = start_available(commands)
+            started = start_available(commands, cache)
 
     def download():
         try:
@@ -151,11 +188,11 @@ def update_with_progress(release, cache, commands):
                 if started is None:
                     window.withdraw()
                     if value is not None:
-                        started = start_available([(value,), *commands], verify_first=True)
+                        started = start_available([(value,), *commands], cache)
                         if started:
                             prune_versions(cache)
                     else:
-                        started = start_available(commands)
+                        started = start_available(commands, cache)
                 window.destroy()
                 return
 
@@ -184,13 +221,15 @@ def main():
         apps = [(version, (exe,)) for version, exe in installed_apps(base / "app", cache)]
         if not frozen:
             source_version = (base / "VERSION").read_text(encoding="ascii").strip()
-            apps.append((source_version, (Path(sys.executable), base / "taskhelper.pyw")))
+            apps.insert(0, (source_version, (Path(sys.executable), base / "taskhelper.pyw")))
             apps.sort(key=lambda item: version_key(item[0]), reverse=True)
         commands = [command for _, command in apps]
         if not apps or already_running(kernel, data / "TaskHelper.lock"):
-            return 0 if start_available(commands) else 1
+            return 0 if start_available(commands, cache) else 1
         update = find_update(apps[0][0], data)
-        started = update_with_progress(update, cache, commands) if update else start_available(commands)
+        if update is not None and (cache / update.version / FAILED_START).exists():
+            update = None
+        started = update_with_progress(update, cache, commands) if update else start_available(commands, cache)
         return 0 if started else 1
     finally:
         kernel.CloseHandle(lock)

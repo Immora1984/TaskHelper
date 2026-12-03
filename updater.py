@@ -18,6 +18,9 @@ REPOSITORY = "Immora1984/TaskHelper"
 RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 ARCHIVE_NAME = "TaskHelper-Windows-x64.zip"
 EXECUTABLE_NAME = "TaskHelperApp.exe"
+FAILED_START = ".failed-start"
+STARTUP_PROTOCOL = "startup-ready-v1"
+READY_ENV = "TASKHELPER_STARTUP_READY"
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA256_PATTERN = re.compile(r"sha256:([a-f0-9]{64})")
 MAX_DOWNLOAD_BYTES = 192 * 1024**2
@@ -58,7 +61,10 @@ def read_version(folder):
 def installed_apps(bundled, cache):
     folders = [bundled] if bundled is not None else []
     if cache.is_dir():
-        folders.extend(folder for folder in cache.iterdir() if folder.is_dir() and not folder.is_symlink())
+        folders.extend(
+            folder for folder in cache.iterdir()
+            if folder.is_dir() and not folder.is_symlink() and not (folder / FAILED_START).exists()
+        )
     apps = []
     for folder in folders:
         version = read_version(folder)
