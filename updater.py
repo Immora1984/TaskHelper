@@ -1,14 +1,17 @@
+import ctypes
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
-from urllib.request import Request, urlopen
 
 
 REPOSITORY = "Immora1984/TaskHelper"
@@ -19,7 +22,7 @@ VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 SHA256_PATTERN = re.compile(r"sha256:([a-f0-9]{64})")
 MAX_DOWNLOAD_BYTES = 192 * 1024**2
 MAX_EXTRACT_BYTES = 512 * 1024**2
-DOWNLOAD_TIMEOUT = 60
+DOWNLOAD_TIMEOUT = 180
 
 
 class UpdateError(ValueError):
@@ -64,10 +67,34 @@ def installed_apps(bundled, cache):
     return sorted(apps, key=lambda item: version_key(item[0]), reverse=True)
 
 
+def start_curl(url, options, stdout):
+    executable = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
+    command = [
+        str(executable), "--disable", "--silent", "--show-error", "--fail", "--location",
+        "--proto", "=https", "--proto-redir", "=https", "--user-agent", "TaskHelper-Updater",
+        *options, "--url", url,
+    ]
+    kernel = ctypes.windll.kernel32
+    kernel.SetDllDirectoryW.argtypes = (ctypes.c_wchar_p,)
+    kernel.SetDllDirectoryW(None)
+    try:
+        return subprocess.Popen(
+            command, stdout=stdout, stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    finally:
+        if getattr(sys, "frozen", False):
+            kernel.SetDllDirectoryW(sys._MEIPASS)
+
+
 def latest_release(current_version):
-    request = Request(RELEASE_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "TaskHelper-Updater"})
-    with urlopen(request, timeout=2) as response:
-        document = json.loads(response.read(1024 * 1024))
+    with start_curl(RELEASE_API, [
+        "--header", "Accept: application/vnd.github+json",
+        "--connect-timeout", "3", "--max-time", "3.5", "--max-filesize", str(1024 * 1024),
+    ], subprocess.PIPE) as process:
+        response, error = process.communicate()
+        if process.returncode:
+            raise UpdateError(error.decode("utf-8", errors="replace").strip())
+    document = json.loads(response)
     tag = document.get("tag_name", "")
     if not isinstance(tag, str) or not tag.startswith("v"):
         return None
@@ -91,20 +118,35 @@ def check_deadline(cancelled, deadline):
 
 
 def download_archive(release, path, cancelled, progress, deadline):
-    request = Request(release.url, headers={"User-Agent": "TaskHelper-Updater"})
-    received = 0
+    check_deadline(cancelled, deadline)
+    path.touch()
+    with start_curl(release.url, [
+        "--connect-timeout", "5", "--max-time", str(DOWNLOAD_TIMEOUT),
+        "--max-filesize", str(release.size), "--output", str(path),
+    ], subprocess.DEVNULL) as process:
+        try:
+            while process.poll() is None:
+                check_deadline(cancelled, deadline)
+                received = path.stat().st_size
+                if received > release.size:
+                    raise UpdateError("Размер архива не совпадает с релизом")
+                progress(received * 100 // release.size)
+                cancelled.wait(.1)
+            _, error = process.communicate()
+            if process.returncode:
+                raise UpdateError(error.decode("utf-8", errors="replace").strip())
+        finally:
+            if process.poll() is None:
+                process.kill()
+    check_deadline(cancelled, deadline)
     checksum = hashlib.sha256()
-    with urlopen(request, timeout=5) as response, path.open("wb") as target:
-        while chunk := response.read1(256 * 1024):
+    with path.open("rb") as file:
+        while chunk := file.read(256 * 1024):
             check_deadline(cancelled, deadline)
-            received += len(chunk)
-            if received > release.size:
-                raise UpdateError("Размер архива не совпадает с релизом")
-            target.write(chunk)
             checksum.update(chunk)
-            progress(received * 100 // release.size)
-    if received != release.size or checksum.hexdigest() != release.sha256:
+    if path.stat().st_size != release.size or checksum.hexdigest() != release.sha256:
         raise UpdateError("Не удалось подтвердить целостность архива")
+    progress(100)
 
 
 def extract_app(path, destination, cancelled, deadline):

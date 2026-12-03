@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tkinter as tk
+import traceback
 from ctypes import wintypes
 from pathlib import Path
 from queue import Empty, Queue
@@ -13,7 +14,7 @@ from tkinter import ttk
 from updater import DOWNLOAD_TIMEOUT, install_release, installed_apps, latest_release, prune_versions, version_key
 
 
-STARTUP_TIMEOUT = 2.5
+STARTUP_TIMEOUT = 4
 ERROR_ALREADY_EXISTS = 183
 WAIT_TIMEOUT = 258
 SYNCHRONIZE = 0x00100000
@@ -72,26 +73,37 @@ def start_available(commands, verify_first=False):
     return False
 
 
-def find_update(version):
+def record_update_error(data, error):
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "update-error.txt").write_text("".join(traceback.format_exception(error)), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def find_update(version, data):
     result = Queue(maxsize=1)
 
     def check():
         try:
             result.put(latest_release(version))
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            record_update_error(data, error)
             result.put(None)
 
     Thread(target=check, daemon=True).start()
     try:
         return result.get(timeout=STARTUP_TIMEOUT)
     except Empty:
+        record_update_error(data, TimeoutError("GitHub release check timed out"))
         return None
 
 
 def update_with_progress(release, cache, commands):
     try:
         window = tk.Tk()
-    except tk.TclError:
+    except tk.TclError as error:
+        record_update_error(cache.parent, error)
         return start_available(commands)
     window.title("TaskHelper")
     window.resizable(False, False)
@@ -118,8 +130,10 @@ def update_with_progress(release, cache, commands):
     def download():
         try:
             executable = install_release(release, cache, cancelled, lambda percent: messages.put(("progress", percent)))
-        except Exception:
+        except Exception as error:
             # The installed copy is independent of the update staging directory.
+            if not cancelled.is_set():
+                record_update_error(cache.parent, error)
             executable = None
         messages.put(("done", executable))
 
@@ -175,7 +189,7 @@ def main():
         commands = [command for _, command in apps]
         if not apps or already_running(kernel, data / "TaskHelper.lock"):
             return 0 if start_available(commands) else 1
-        update = find_update(apps[0][0])
+        update = find_update(apps[0][0], data)
         started = update_with_progress(update, cache, commands) if update else start_available(commands)
         return 0 if started else 1
     finally:
