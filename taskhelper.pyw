@@ -10,24 +10,25 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 
 from PySide6.QtCore import (
-    QAbstractNativeEventFilter, QEvent, QLibraryInfo, QLockFile,
+    QAbstractNativeEventFilter, QEvent, QItemSelectionModel, QLibraryInfo, QLockFile,
     QObject, QPoint, QRect, QSettings, QSignalBlocker, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QColor, QCursor, QDesktopServices, QDrag, QFont, QIcon, QIconEngine, QImage, QKeySequence,
-    QPainter, QPainterPath, QPalette, QPen, QPixmap, QShortcut, QTextCharFormat, QTextCursor, QTextImageFormat,
+    QPainter, QPainterPath, QPalette, QPen, QPixmap, QShortcut, QTextCharFormat, QTextCursor, QTextDocument,
+    QTextFormat, QTextImageFormat,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPushButton, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOption,
-    QSystemTrayIcon, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSystemTrayIcon, QTextEdit, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget,
 )
 
 from storage import BACKUP_FILENAME, TemplateStore
 from rich_clipboard import clipboard_data, image_as_png
 from onboarding import FirstRun, Tutorial
-from updater import READY_ENV
+from updater import READY_ENV, REPOSITORY
 
 
 ROOT = Path(__file__).resolve().parent
@@ -80,8 +81,8 @@ QPushButton[iconOnly="true"] { padding: 0; border: 1px solid transparent; }
 QPushButton[iconOnly="true"]:focus { border-color: #456481; }
 QLabel#searchStateMessage { color: #203142; }
 QLabel#dialogMessage { color: #000000; font-weight: normal; }
-QLabel#folderTitle { color: #203142; font-weight: bold; }
-QLabel#authorCredit { color: #536577; }
+QPushButton#authorCredit { background: transparent; border: 0; padding: 0; color: #536577; }
+QPushButton#authorCredit:hover, QPushButton#authorCredit:focus { text-decoration: underline; }
 QLabel#transientNotice {
     background: #eaf0f5; color: #203142; border: 1px solid #cfd9e4;
     border-radius: 8px; padding: 5px 10px 5px 30px; font-weight: normal;
@@ -113,8 +114,8 @@ QPushButton:hover { background: #454545; }
 QPushButton:checked, QPushButton:default { background: #bac3d1; color: #191919; }
 QPushButton:disabled { background: #1d1d1d; color: #858585; }
 QPushButton#templatesButton:focus, QPushButton[iconOnly="true"]:focus { border-color: #bac3d1; }
-QLabel#searchStateMessage, QLabel#dialogMessage, QLabel#folderTitle { color: #eeeeee; }
-QLabel#authorCredit { color: #a7b3c2; }
+QLabel#searchStateMessage, QLabel#dialogMessage { color: #eeeeee; }
+QPushButton#authorCredit { color: #a7b3c2; }
 QLabel#transientNotice { background: #272727; color: #eeeeee; border-color: #454545; }
 QLabel#startupNotice { background: #272727; color: #eeeeee; border-color: #454545; }
 QWidget[toolGroup="true"] { background: #1d1d1d; border-color: #454545; }
@@ -233,6 +234,22 @@ class Prompt(QDialog):
         if default:
             button.setFocus()
 
+    def add_icon_choices(self, confirm_label, *, confirm_default):
+        dark = QApplication.instance().property("darkTheme")
+        normal = "#eeeeee" if dark else "#203142"
+        accent_text = "#191919" if dark else "#ffffff"
+        cross = outline_icon(((5, 5), (15, 15)), ((15, 5), (5, 15)),
+                             color=normal if confirm_default else accent_text)
+        check = outline_icon(((4, 10), (8, 14), (16, 6)),
+                             color=accent_text if confirm_default else normal)
+        cancel = icon_button(cross, "Отмена", self.reject)
+        confirm = icon_button(check, confirm_label, self.accept)
+        self.actions.addWidget(cancel)
+        self.actions.addWidget(confirm)
+        default = confirm if confirm_default else cancel
+        default.setDefault(True)
+        default.setFocus()
+
     def run(self):
         result = self.exec()
         self.deleteLater()
@@ -245,25 +262,16 @@ class Prompt(QDialog):
         dialog.run()
 
     @classmethod
-    def ask_name(cls, parent, title, text, name, *, confirm_label=None):
+    def ask_name(cls, parent, title, text, name, *, confirm_label=None, field_label="Название шаблона"):
         dialog = cls(parent, title, text)
         field = QLineEdit(name)
-        field.setAccessibleName("Название шаблона")
+        field.setAccessibleName(field_label)
         dialog.content.insertWidget(1, field)
         if confirm_label is None:
             dialog.add_action("Отмена", cls.DialogCode.Rejected)
             dialog.add_action("ОК", cls.DialogCode.Accepted, default=True)
         else:
-            dark = QApplication.instance().property("darkTheme")
-            cross = outline_icon(((5, 5), (15, 15)), ((15, 5), (5, 15)),
-                                 color="#eeeeee" if dark else "#203142")
-            check = outline_icon(((4, 10), (8, 14), (16, 6)),
-                                 color="#191919" if dark else "#ffffff")
-            cancel = icon_button(cross, "Отмена", dialog.reject)
-            confirm = icon_button(check, confirm_label, dialog.accept)
-            confirm.setDefault(True)
-            dialog.actions.addWidget(cancel)
-            dialog.actions.addWidget(confirm)
+            dialog.add_icon_choices(confirm_label, confirm_default=True)
         field.setFocus()
         field.selectAll()
         accepted = dialog.exec() == cls.DialogCode.Accepted
@@ -328,6 +336,19 @@ def home_icon():
     )
 
 
+def restore_icon():
+    return outline_icon(((8, 4), (3, 9), (8, 14)), ((3, 9), (13, 9), (16, 11), (16, 16)))
+
+
+def backup_folder_icon(color=None):
+    return outline_icon(
+        ((2, 17), (2, 5), (6, 5), (8, 7)),
+        ((2, 17), (5, 10), (18, 10), (15, 17), (2, 17)),
+        ((13, 2), (13, 8)), ((10, 5), (13, 8), (16, 5)),
+        color=color,
+    )
+
+
 def icon_button(icon, tooltip, callback):
     button = QPushButton(autoDefault=False)
     button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
@@ -386,6 +407,7 @@ class GlobalHotkey(QAbstractNativeEventFilter):
 class RichText(QTextEdit):
     clicked = Signal(QPoint)
     URL_PATTERN = re.compile(r"(?<!\w)https?\\?://[^\s<>\"\uFFFC]+", re.IGNORECASE)
+    AUTO_LINK = int(QTextFormat.Property.UserProperty)
 
     def __init__(self, **properties):
         super().__init__(**properties)
@@ -446,21 +468,21 @@ class RichText(QTextEdit):
         finally:
             cursor.endEditBlock()
 
-    def linkify(self, first=None, last=None):
+    def linkify(self, first=None, last=None, *, existing_only=False):
         document = self.document()
         block = document.begin() if first is None else first
         cursor = QTextCursor(document)
         cursor.beginEditBlock()
         try:
             while block.isValid():
-                self.linkify_block(block, cursor)
+                self.linkify_block(block, cursor, existing_only)
                 if block == last:
                     break
                 block = block.next()
         finally:
             cursor.endEditBlock()
 
-    def linkify_block(self, block, cursor):
+    def linkify_block(self, block, cursor, existing_only):
         text = block.text()
         matches = list(self.URL_PATTERN.finditer(text))
         if not matches:
@@ -469,8 +491,9 @@ class RichText(QTextEdit):
         fragments = block.begin()
         while not fragments.atEnd():
             fragment = fragments.fragment()
-            if fragment.charFormat().isAnchor():
-                anchors.append((fragment.position(), fragment.position() + fragment.length()))
+            fmt = fragment.charFormat()
+            if fmt.isAnchor():
+                anchors.append((fragment.position(), fragment.position() + fragment.length(), fmt))
             fragments += 1
         for match in matches:
             address = match.group().rstrip(".,;:!?")
@@ -482,15 +505,27 @@ class RichText(QTextEdit):
                 continue
             start = block.position() + len(text[:match.start()].encode("utf-16-le")) // 2
             end = start + len(address.encode("utf-16-le")) // 2
-            if any(start < right and end > left for left, right in anchors):
+            overlaps = [(left, right, fmt) for left, right, fmt in anchors if start < right and end > left]
+            href = url.toString()
+            if any(not fmt.boolProperty(self.AUTO_LINK)
+                   and (QUrl(fmt.anchorHref()) != url or left < start or right > end)
+                   for left, right, fmt in overlaps):
+                continue
+            covered = sum(min(right, end) - max(left, start) for left, right, _ in overlaps)
+            if existing_only and covered != end - start:
+                continue
+            if covered == end - start and all(fmt.boolProperty(self.AUTO_LINK) and fmt.anchorHref() == href
+                                             for _, _, fmt in overlaps):
                 continue
             cursor.setPosition(start)
             cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             fmt = QTextCharFormat()
             fmt.setAnchor(True)
-            fmt.setAnchorHref(url.toString())
-            fmt.setFontUnderline(True)
-            fmt.setForeground(self.palette().color(QPalette.ColorRole.Link))
+            fmt.setAnchorHref(href)
+            fmt.setProperty(self.AUTO_LINK, True)
+            if not existing_only:
+                fmt.setFontUnderline(True)
+                fmt.setForeground(self.palette().color(QPalette.ColorRole.Link))
             cursor.mergeCharFormat(fmt)
 
     def copy_template(self):
@@ -498,15 +533,18 @@ class RichText(QTextEdit):
         cursor.select(cursor.SelectionType.Document)
         if not cursor.hasSelection():
             return False
-        QApplication.clipboard().setMimeData(clipboard_data(cursor))
+        QApplication.clipboard().setMimeData(self.clipboard_mime(cursor))
         return True
 
     def createMimeDataFromSelection(self):
         cursor = self.textCursor()
-        mime = clipboard_data(cursor)
+        mime = self.clipboard_mime(cursor)
         if self.isReadOnly() and cursor.hasSelection():
             mime.setData(PREVIEW_COPY_FORMAT, b"1")
         return mime
+
+    def clipboard_mime(self, cursor):
+        return clipboard_data(cursor)
 
 
     def mousePressEvent(self, event):
@@ -540,6 +578,102 @@ class RichText(QTextEdit):
     def is_click(self, event):
         distance = (event.position().toPoint() - self.press_position).manhattanLength()
         return distance < QApplication.startDragDistance()
+
+
+class TemplatePreview(RichText):
+    def __init__(self):
+        super().__init__(readOnly=True)
+        self.setUndoRedoEnabled(False)
+        self.zoom_level = 0
+        self.original_html = ""
+
+    def set_template_html(self, html):
+        self.original_html = html
+        self.render_template()
+
+    def release_template(self):
+        self.original_html = ""
+        document = QTextDocument(self)
+        document.setUndoRedoEnabled(False)
+        self.setDocument(document)
+
+    def zoom_by(self, step):
+        level = max(-4, min(8, self.zoom_level + step))
+        if level == self.zoom_level:
+            return
+        cursor = self.textCursor()
+        anchor, position = cursor.anchor(), cursor.position()
+        bar = self.verticalScrollBar()
+        fraction = bar.value() / max(1, bar.maximum())
+        self.zoom_level = level
+        self.render_template()
+        cursor = self.textCursor()
+        cursor.setPosition(anchor)
+        cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        bar.setValue(round(fraction * bar.maximum()))
+
+    def render_template(self):
+        document = self.document()
+        document.setDefaultFont(self.font())
+        self.setHtml(self.original_html)
+        if not self.zoom_level or document.isEmpty():
+            return
+        factor = 1.1 ** self.zoom_level
+        base_font = document.defaultFont()
+        formats = []
+        block = document.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                formats.append((fragment.position(), fragment.length(), fragment.charFormat()))
+                it += 1
+            block = block.next()
+        cursor = QTextCursor(document)
+        for position, length, fmt in formats:
+            if fmt.isImageFormat():
+                fmt = fmt.toImageFormat()
+                resource = document.resource(QTextDocument.ResourceType.ImageResource, QUrl(fmt.name()))
+                width, height = fmt.width(), fmt.height()
+                if isinstance(resource, (QImage, QPixmap)) and not resource.isNull():
+                    ratio = resource.width() / resource.height()
+                    width = width or (height * ratio if height else resource.width())
+                    height = height or width / ratio
+                if width:
+                    fmt.setWidth(width * factor)
+                if height:
+                    fmt.setHeight(height * factor)
+            elif fmt.hasProperty(QTextFormat.Property.FontPixelSize):
+                # Imported HTML can carry a pixel size alongside the inherited point size.
+                pixels = fmt.intProperty(QTextFormat.Property.FontPixelSize)
+                fmt.setProperty(QTextFormat.Property.FontPixelSize, max(1, round(pixels * factor)))
+            elif fmt.fontPointSize() > 0:
+                fmt.setFontPointSize(fmt.fontPointSize() * factor)
+            elif base_font.pointSizeF() > 0:
+                fmt.setFontPointSize(base_font.pointSizeF() * factor)
+            else:
+                fmt.setProperty(QTextFormat.Property.FontPixelSize, max(1, round(base_font.pixelSize() * factor)))
+            cursor.setPosition(position)
+            cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+            cursor.setCharFormat(fmt)
+        font = document.defaultFont()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * factor)
+        else:
+            font.setPixelSize(max(1, round(font.pixelSize() * factor)))
+        document.setDefaultFont(font)
+
+    def clipboard_mime(self, selection):
+        if not self.zoom_level:
+            return super().clipboard_mime(selection)
+        original = QTextDocument()
+        original.setDefaultFont(self.font())
+        original.setHtml(self.original_html)
+        cursor = QTextCursor(original)
+        cursor.setPosition(selection.anchor())
+        cursor.setPosition(selection.position(), QTextCursor.MoveMode.KeepAnchor)
+        return super().clipboard_mime(cursor)
 
 
 class FolderPicker(QComboBox):
@@ -593,9 +727,11 @@ class Editor(QDialog):
         self.original_folder = template.folder_id if template else folder_id
         self.folder.setCurrentIndex(max(0, self.folder.findData(self.original_folder)))
         folder_row = QHBoxLayout()
-        folder_label = QLabel("Папка")
-        folder_label.setObjectName("folderTitle")
-        folder_row.addWidget(folder_label)
+        self.folder_label = QLabel()
+        self.folder_label.setAccessibleName("Папка")
+        self.folder_label.setToolTip("Папка")
+        self.folder_label.setPixmap(tree_folder_icon(False).pixmap(20, 20))
+        folder_row.addWidget(self.folder_label)
         folder_row.addWidget(self.folder, 1)
         layout.addLayout(folder_row)
         self.text = RichText()
@@ -617,22 +753,25 @@ class Editor(QDialog):
         layout.addWidget(self.text)
         if name is not None:
             self.text.setHtml(store.get(template_id))
+            self.text.setUndoRedoEnabled(False)
+            self.text.linkify(existing_only=True)
+            self.text.setUndoRedoEnabled(True)
         self.text.document().setModified(False)
-        if name is None:
-            save = QPushButton("Добавить")
-            save.clicked.connect(self.save)
-            layout.addWidget(save, alignment=Qt.AlignmentFlag.AlignRight)
-        else:
-            save = icon_button(
-                outline_icon(
-                    ((3, 3), (14, 3), (17, 6), (17, 17), (3, 17), (3, 3)),
-                    ((6, 3), (6, 8), (13, 8), (13, 3)),
-                    ((6, 17), (6, 12), (14, 12), (14, 17)),
-                ),
-                "Сохранить шаблон", self.save,
-            )
-            toolbar.addWidget(save)
+        save = icon_button(
+            outline_icon(
+                ((3, 3), (14, 3), (17, 6), (17, 17), (3, 17), (3, 3)),
+                ((6, 3), (6, 8), (13, 8), (13, 3)),
+                ((6, 17), (6, 12), (14, 12), (14, 17)),
+            ),
+            "Сохранить шаблон", self.save,
+        )
+        toolbar.addWidget(save)
         self.text.setFocus()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "folder_label"):
+            self.folder_label.setPixmap(tree_folder_icon(False).pixmap(20, 20))
 
     def format_button(self, glyph, label, shortcut, callback):
         button = QPushButton(glyph, checkable=True, autoDefault=False)
@@ -833,7 +972,10 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
     closed_folder = tree_folder_icon(False)
     open_folder = tree_folder_icon(True)
     document = tree_document_icon()
-    recent_document = tree_document_icon(recent=True) if recent_ids else None
+    recent_rank = {key: rank for rank, key in enumerate(recent_ids)}
+    recent_document = tree_document_icon(recent=True) if recent_rank else None
+    if recent_rank:
+        template_rows.sort(key=lambda template: recent_rank.get(template.id, len(recent_rank)))
     tree.clear()
     for folder_id, name in all_folders:
         if query and folder_id not in matching_folders and folder_id not in parents:
@@ -845,20 +987,54 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
         folder_items[folder_id] = item
     for template in template_rows:
+        recent = template.id in recent_rank
         parent = tree if template.folder_id is None else folder_items[template.folder_id]
         item = QTreeWidgetItem(parent, [template.name])
         item.setData(0, TEMPLATE_ROLE, template.id)
-        recent = template.id in recent_ids
         item.setIcon(0, recent_document if recent else document)
         if recent:
             item.setToolTip(0, f"Недавно использован: {template.name}")
         template_items[template.id] = item
+    promoted = {}
+    for key in recent_ids:
+        item = template_items.get(key)
+        if item is not None:
+            row = item.parent() or item
+            promoted.setdefault(tree.indexOfTopLevelItem(row), row)
+    for index in sorted(promoted, reverse=True):
+        tree.takeTopLevelItem(index)
+    tree.insertTopLevelItems(0, list(promoted.values()))
+    recent_folders = {item.data(0, FOLDER_ROLE) for item in promoted.values()}
     for folder_id, item in folder_items.items():
-        is_expanded = bool(query) or folder_id in expanded
+        is_expanded = bool(query) or folder_id in expanded or folder_id in recent_folders
         item.setExpanded(is_expanded)
         if is_expanded:
             item.setIcon(0, open_folder)
     return folder_items, template_items
+
+
+class ZoomableTree(QTreeWidget):
+    def __init__(self):
+        super().__init__()
+        self.zoom_level = 0
+        self.base_font = self.font()
+        self.base_icon_size = QSize(18, 18)
+        self.setIconSize(self.base_icon_size)
+
+    def zoom_by(self, step):
+        level = max(-4, min(8, self.zoom_level + step))
+        if level == self.zoom_level:
+            return
+        self.zoom_level = level
+        factor = 1.1 ** level
+        font = QFont(self.base_font)
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * factor)
+        else:
+            font.setPixelSize(max(1, round(font.pixelSize() * factor)))
+        self.setFont(font)
+        self.setIconSize(self.base_icon_size * factor)
+        self.setStyleSheet(f"QTreeWidget::item {{ min-height: {round(25 * factor)}px; }}" if level else "")
 
 
 class Search(QDialog):
@@ -874,14 +1050,13 @@ class Search(QDialog):
         layout = QVBoxLayout(self)
         self.query = QLineEdit(placeholderText="Найти шаблон")
         self.expanded_folders = set()
-        self.results = QTreeWidget()
-        self.results.setIconSize(QSize(18, 18))
+        self.results = ZoomableTree()
         self.results.setHeaderHidden(True)
         self.results.setUniformRowHeights(True)
         self.results.setExpandsOnDoubleClick(False)
         self.results.setAnimated(True)
         self.results.setMinimumWidth(170)
-        self.preview = RichText(readOnly=True)
+        self.preview = TemplatePreview()
         self.preview_id = None
         self.preview.setPlaceholderText("Здесь появится шаблон")
         panes = QSplitter()
@@ -925,10 +1100,11 @@ class Search(QDialog):
         layout.addWidget(self.status)
         self.query.textChanged.connect(self.refresh)
         self.query.returnPressed.connect(self.activate_current)
-        for key, step in (("Down", 1), ("Up", -1)):
-            shortcut = QShortcut(QKeySequence(key), self.query)
-            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-            shortcut.activated.connect(lambda offset=step: self.move_result(offset))
+        for widget in (self.query, self.results):
+            for key, step in (("Down", 1), ("Up", -1)):
+                shortcut = QShortcut(QKeySequence(key), widget)
+                shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+                shortcut.activated.connect(lambda offset=step: self.move_result(offset))
         self.results.currentItemChanged.connect(self.show_selection)
         self.results.itemClicked.connect(self.toggle_folder)
         self.results.itemExpanded.connect(lambda item: self.folder_expansion_changed(item, True))
@@ -944,10 +1120,13 @@ class Search(QDialog):
 
     def refresh(self):
         query = self.query.text().strip()
-        recent_ids = {template.id for template in self.store.recent()}
+        recent_ids = [template.id for template in self.store.recent()]
         with QSignalBlocker(self.results):
             fill_template_tree(self.results, self.store, query, self.expanded_folders, recent_ids)
             first = self.results.topLevelItem(0)
+            first_child = first.child(0) if first is not None and first.childCount() else None
+            if first_child is not None and first_child.data(0, TEMPLATE_ROLE) in recent_ids:
+                first = first_child
             if query:
                 # Enter from the search field should copy the first matching answer.
                 for index in range(self.results.topLevelItemCount()):
@@ -978,22 +1157,45 @@ class Search(QDialog):
 
     def move_result(self, step):
         item = self.results.currentItem()
-        if item is not None:
-            adjacent = self.results.itemBelow(item) if step > 0 else self.results.itemAbove(item)
-            if adjacent is not None:
-                self.results.setCurrentItem(adjacent)
-                self.results.scrollToItem(adjacent)
+        if item is None:
+            return
+        adjacent_item = self.results.itemBelow if step > 0 else self.results.itemAbove
+        if step > 0 and item.childCount() and not item.isExpanded():
+            item.setExpanded(True)
+        candidate = adjacent_item(item)
+        while candidate is not None and candidate.data(0, TEMPLATE_ROLE) is None:
+            if candidate.childCount() and not candidate.isExpanded():
+                candidate.setExpanded(True)
+                candidate = candidate.child(0 if step > 0 else candidate.childCount() - 1)
+                break
+            candidate = adjacent_item(candidate)
+        if candidate is not None:
+            self.results.setCurrentItem(candidate)
+            self.results.scrollToItem(candidate)
 
     def show_template(self, template_id):
         self.status.hide()
         if self.preview_id != template_id:
-            self.preview.setHtml(self.store.get(template_id) if template_id is not None else "")
+            self.preview.set_template_html(self.store.get(template_id) if template_id is not None else "")
             self.preview_id = template_id
+
+    def hideEvent(self, event):
+        if not self.isMinimized() and self.preview.original_html:
+            self.preview.release_template()
+            self.preview_id = None
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.show_selection(self.results.currentItem())
 
     def show_selection(self, item, _previous=None):
         is_folder = item is not None and item.data(0, FOLDER_ROLE) is not None
         if is_folder:
-            hint = "Выберите шаблон в папке" if item.childCount() else "Папка пуста. Нажмите Enter, чтобы добавить шаблон."
+            if item.childCount():
+                hint = "Выберите шаблон в папке"
+            else:
+                hint = "Папка пуста. Нажмите Enter, чтобы добавить шаблон."
         else:
             hint = "Здесь появится шаблон"
         self.preview.setPlaceholderText(hint)
@@ -1074,48 +1276,66 @@ class Search(QDialog):
         self.query.setFocus()
 
 
-class TemplateTree(QTreeWidget):
-    template_moved = Signal(int, object, object, bool)
+class TemplateTree(ZoomableTree):
+    templates_moved = Signal(object, object, object, bool)
     folder_moved = Signal(int, object, bool)
 
     def __init__(self):
         super().__init__()
         self.setObjectName("homeTree")
-        self.credit = QLabel("by Immora", self)
+        self.credit = QPushButton("by Immora", self, autoDefault=False)
         self.credit.setObjectName("authorCredit")
         self.credit.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold, italic=True))
-        self.credit.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.credit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.credit.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.credit.setToolTip("Открыть репозиторий TaskHelper на GitHub")
+        self.credit.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{REPOSITORY}")))
         self.setHeaderHidden(True)
         self.setUniformRowHeights(True)
         self.setAnimated(True)
         self.setExpandsOnDoubleClick(False)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(True)
 
     def startDrag(self, supported_actions):
-        index = self.currentIndex()
-        if index.isValid():
+        sources = self.drag_items()
+        if sources:
             drag = QDrag(self)
-            drag.setMimeData(self.model().mimeData([index]))
+            drag.setMimeData(self.model().mimeData([self.indexFromItem(item) for item in sources]))
             drag.exec(Qt.DropAction.MoveAction)
 
+    def drag_items(self):
+        current = self.currentItem()
+        if current is None:
+            return []
+        if current.data(0, FOLDER_ROLE) is not None and current.isSelected():
+            return [current]
+        items = []
+        iterator = QTreeWidgetItemIterator(self, QTreeWidgetItemIterator.IteratorFlag.Selected)
+        while (item := iterator.value()) is not None:
+            if item.data(0, TEMPLATE_ROLE) is not None:
+                items.append(item)
+            iterator += 1
+        return items
+
     def dropEvent(self, event):
-        source = self.currentItem()
-        if event.source() is not self or source is None:
+        sources = self.drag_items()
+        if event.source() is not self or not sources:
             event.ignore()
             return
         position = self.dropIndicatorPosition()
         target = self.itemAt(event.position().toPoint()) if position != self.DropIndicatorPosition.OnViewport else None
-        if target is source:
+        if target in sources:
             event.ignore()
             return
-        self.move_item(source, target, position)
+        self.move_items(sources, target, position)
         event.setDropAction(Qt.DropAction.MoveAction)
         event.accept()
 
-    def move_item(self, source, target, position):
-        source_folder = source.data(0, FOLDER_ROLE)
+    def move_items(self, sources, target, position):
+        source_folder = sources[0].data(0, FOLDER_ROLE)
         target_folder = target.data(0, FOLDER_ROLE) if target is not None else None
         after = position != self.DropIndicatorPosition.AboveItem
         if source_folder is not None:
@@ -1124,12 +1344,12 @@ class TemplateTree(QTreeWidget):
             self.folder_moved.emit(source_folder, target_folder, after)
         elif target_folder is not None:
             folder_id = target_folder if position == self.DropIndicatorPosition.OnItem else None
-            self.template_moved.emit(source.data(0, TEMPLATE_ROLE), folder_id, None, False)
+            self.templates_moved.emit([item.data(0, TEMPLATE_ROLE) for item in sources], folder_id, None, False)
         else:
             parent = target.parent() if target is not None else None
             folder_id = parent.data(0, FOLDER_ROLE) if parent is not None else None
             anchor = target.data(0, TEMPLATE_ROLE) if target is not None else None
-            self.template_moved.emit(source.data(0, TEMPLATE_ROLE), folder_id, anchor, after)
+            self.templates_moved.emit([item.data(0, TEMPLATE_ROLE) for item in sources], folder_id, anchor, after)
 
 
     def resizeEvent(self, event):
@@ -1156,14 +1376,13 @@ class Home(QDialog):
         self.query.textChanged.connect(self.refresh)
         layout.addWidget(self.query)
         self.names = TemplateTree()
-        self.names.setIconSize(QSize(18, 18))
         self.names.setAccessibleName("Все шаблоны")
         self.names.itemExpanded.connect(lambda item: self.remember_expansion(item, True))
         self.names.itemCollapsed.connect(lambda item: self.remember_expansion(item, False))
-        self.names.itemClicked.connect(self.toggle_folder)
+        self.names.itemClicked.connect(self.toggle_clicked_folder)
         self.names.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.names.customContextMenuRequested.connect(self.show_item_menu)
-        self.names.template_moved.connect(self.move_template)
+        self.names.templates_moved.connect(self.move_templates)
         self.names.folder_moved.connect(self.move_folder)
         layout.addWidget(self.names)
         actions = QHBoxLayout()
@@ -1213,16 +1432,18 @@ class Home(QDialog):
         actions.addWidget(tool_group(add, self.new_folder, self.edit_item))
         actions.addWidget(tool_group(collapse, expand))
         actions.addStretch()
+        self.undo_delete = icon_button(restore_icon(), "Отменить удаление шаблона", self.restore_last_deleted)
+        self.undo_delete.hide()
+        actions.addWidget(self.undo_delete)
         actions.addWidget(tool_group(self.delete_item, trash))
         actions.addWidget(tool_group(import_button, export_button))
         self.names.itemActivated.connect(self.edit_activated_template)
         self.names.currentItemChanged.connect(self.update_actions)
+        self.names.itemSelectionChanged.connect(lambda: self.update_actions(self.names.currentItem()))
         layout.addLayout(actions)
-        self.undo_delete = QPushButton("Шаблон удалён. Отменить")
-        self.undo_delete.clicked.connect(self.restore_last_deleted)
-        self.undo_delete.hide()
-        self.last_deleted = None
-        layout.addWidget(self.undo_delete)
+        self.last_deleted = {}
+        self.undo_delete_timer = QTimer(self, singleShot=True, interval=5000, timerType=Qt.TimerType.PreciseTimer)
+        self.undo_delete_timer.timeout.connect(self.clear_last_deleted)
         self.refresh()
 
     def refresh(self):
@@ -1230,15 +1451,23 @@ class Home(QDialog):
         current = self.names.currentItem()
         selected_folder = current.data(0, FOLDER_ROLE) if current is not None else None
         selected_template = current.data(0, TEMPLATE_ROLE) if current is not None else None
+        selected_ids = self.selected_template_ids()
         with QSignalBlocker(self.names):
             folders, templates = fill_template_tree(self.names, self.store, query, self.expanded_folders)
             selection = folders.get(selected_folder) or templates.get(selected_template)
             self.names.setCurrentItem(selection or self.names.topLevelItem(0))
+            remaining = [templates[key] for key in selected_ids if key in templates]
+            if remaining:
+                self.names.clearSelection()
+                self.names.setCurrentItem(templates.get(selected_template) or remaining[0], 0,
+                                          QItemSelectionModel.SelectionFlag.NoUpdate)
+                for item in remaining:
+                    item.setSelected(True)
         self.update_actions(self.names.currentItem())
 
     def update_actions(self, item, _previous=None):
-        self.edit_item.setEnabled(item is not None)
-        self.delete_item.setEnabled(item is not None)
+        self.edit_item.setEnabled(item is not None and item.isSelected())
+        self.delete_item.setEnabled(bool(self.names.selectedItems()))
 
     def edit_selected(self):
         item = self.names.currentItem()
@@ -1252,15 +1481,20 @@ class Home(QDialog):
 
     def show_item_menu(self, position):
         item = self.names.itemAt(position)
-        if item is None:
-            return
-        self.names.setCurrentItem(item)
+        if item is not None:
+            preserve = item.isSelected() and item.data(0, TEMPLATE_ROLE) is not None
+            flag = QItemSelectionModel.SelectionFlag.NoUpdate if preserve else QItemSelectionModel.SelectionFlag.ClearAndSelect
+            self.names.setCurrentItem(item, 0, flag)
         menu = self.item_menu(item)
         menu.exec(self.names.viewport().mapToGlobal(position))
         menu.deleteLater()
 
     def item_menu(self, item):
         menu = QMenu(self.names)
+        if item is None:
+            menu.addAction("Создать папку", self.create_folder)
+            menu.addAction("Создать шаблон", lambda: self.edit_template())
+            return menu
         folder_id = item.data(0, FOLDER_ROLE)
         if folder_id is not None:
             menu.addAction("Свернуть папку" if item.isExpanded() else "Развернуть папку", lambda: self.toggle_folder(item))
@@ -1270,10 +1504,11 @@ class Home(QDialog):
             menu.addAction("Удалить папку", self.delete_selected)
         else:
             template_id = item.data(0, TEMPLATE_ROLE)
-            menu.addAction("Редактировать шаблон", self.edit_selected)
+            menu.addAction("Изменить шаблон", self.edit_selected)
             menu.addAction("Изменить наименование", lambda: self.rename_template(template_id))
             menu.addSeparator()
-            menu.addAction("Удалить шаблон", self.delete_selected)
+            label = "Удалить выбранные шаблоны" if len(self.selected_template_ids()) > 1 else "Удалить шаблон"
+            menu.addAction(label, self.delete_selected)
         return menu
 
     def rename_template(self, template_id):
@@ -1325,6 +1560,11 @@ class Home(QDialog):
         if item.data(0, FOLDER_ROLE) is not None:
             item.setExpanded(not item.isExpanded())
 
+    def toggle_clicked_folder(self, item, _column):
+        modifiers = QApplication.keyboardModifiers()
+        if not modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            self.toggle_folder(item)
+
     def remember_expansion(self, item, expanded):
         folder_id = item.data(0, FOLDER_ROLE)
         if folder_id is not None:
@@ -1353,9 +1593,9 @@ class Home(QDialog):
             return folder.data(0, FOLDER_ROLE)
         return None
 
-    def move_template(self, template_id, folder_id, anchor, after):
+    def move_templates(self, template_ids, folder_id, anchor, after):
         try:
-            self.store.move_template(template_id, folder_id, anchor, after)
+            self.store.move_templates(template_ids, folder_id, anchor, after)
         except (ValueError, SQLiteError) as error:
             Prompt.inform(self, "Ошибка перемещения", str(error))
             return
@@ -1374,7 +1614,10 @@ class Home(QDialog):
     def create_folder(self):
         name = ""
         while True:
-            name, accepted = Prompt.ask_name(self, "Новая папка", "Введите название папки.", name)
+            name, accepted = Prompt.ask_name(
+                self, "Новая папка", "Введите название папки.", name,
+                confirm_label="Создать папку", field_label="Название папки",
+            )
             if not accepted:
                 return
             try:
@@ -1397,13 +1640,14 @@ class Home(QDialog):
 
     def delete_selected(self):
         item = self.names.currentItem()
-        if item is None:
-            return
-        folder_id = item.data(0, FOLDER_ROLE)
-        if folder_id is not None:
+        template_ids = self.selected_template_ids()
+        if template_ids:
+            self.delete_templates(template_ids)
+        elif item is not None and item.isSelected() and (folder_id := item.data(0, FOLDER_ROLE)) is not None:
             self.delete_folder(folder_id)
-        else:
-            self.delete(item.data(0, TEMPLATE_ROLE), item.text(0))
+
+    def selected_template_ids(self):
+        return [key for item in self.names.selectedItems() if (key := item.data(0, TEMPLATE_ROLE)) is not None]
 
     def delete_folder(self, folder_id):
         with_data = 2
@@ -1426,25 +1670,39 @@ class Home(QDialog):
         self.expanded_folders.discard(folder_id)
         self.changed()
 
-    def delete(self, template_id, name):
-        dialog = Prompt(self, "Удаление шаблона", "Вы точно хотите удалить шаблон?")
-        dialog.add_action("Нет", QDialog.DialogCode.Rejected, default=True)
-        dialog.add_action("Да", QDialog.DialogCode.Accepted)
+    def delete_templates(self, template_ids):
+        if len(template_ids) == 1:
+            dialog = Prompt(self, "Удаление шаблона", "Вы точно хотите удалить шаблон?")
+            label = "Удалить шаблон"
+        else:
+            dialog = Prompt(self, "Удаление шаблонов", f"Удалить выбранные шаблоны ({len(template_ids)})?")
+            label = "Удалить выбранные шаблоны"
+        dialog.add_icon_choices(label, confirm_default=False)
         if dialog.run() != QDialog.DialogCode.Accepted:
             return
         try:
-            template_id = self.store.delete(template_id)
+            deleted = self.store.delete_templates(template_ids)
         except (OSError, SQLiteError) as error:
             Prompt.inform(self, "Ошибка удаления", str(error))
             return
-        if template_id is not None:
-            self.last_deleted = (template_id, name)
+        if deleted:
+            self.last_deleted = dict(deleted)
+            label = "Отменить удаление шаблона" if len(deleted) == 1 else "Отменить удаление шаблонов"
+            self.undo_delete.setToolTip(label)
+            self.undo_delete.setAccessibleName(label)
             self.undo_delete.show()
+            self.undo_delete_timer.start()
         self.changed()
 
     def restore_last_deleted(self):
-        if self.last_deleted is not None:
-            self.restore(*self.last_deleted, parent=self)
+        if self.last_deleted:
+            try:
+                self.store.restore_templates(self.last_deleted.items())
+            except (ValueError, SQLiteError) as error:
+                Prompt.inform(self, "Ошибка восстановления", str(error))
+                return
+            self.clear_last_deleted()
+            self.changed()
 
     def restore(self, template_id, name, parent):
         try:
@@ -1452,13 +1710,16 @@ class Home(QDialog):
         except (ValueError, SQLiteError) as error:
             Prompt.inform(parent, "Ошибка восстановления", str(error))
             return False
-        if self.last_deleted is not None and template_id == self.last_deleted[0]:
-            self.clear_last_deleted()
+        if template_id in self.last_deleted:
+            self.last_deleted.pop(template_id)
+            if not self.last_deleted:
+                self.clear_last_deleted()
         self.changed()
         return True
 
     def clear_last_deleted(self):
-        self.last_deleted = None
+        self.undo_delete_timer.stop()
+        self.last_deleted.clear()
         self.undo_delete.hide()
 
     def import_templates(self):
@@ -1520,10 +1781,13 @@ class Trash(QDialog):
         layout.addWidget(self.empty)
         layout.addWidget(self.items, 1)
         actions = QHBoxLayout()
-        self.clear_button = QPushButton("Очистить корзину", autoDefault=False)
-        self.clear_button.clicked.connect(self.clear)
-        self.restore_button = QPushButton("Восстановить", autoDefault=False)
-        self.restore_button.clicked.connect(self.restore_selected)
+        self.clear_button = icon_button(
+            outline_icon(((4, 5), (16, 5)), ((8, 5), (8, 3), (12, 3), (12, 5)),
+                         ((5, 6), (6, 17), (14, 17), (15, 6)),
+                         ((8, 9), (12, 13)), ((12, 9), (8, 13))),
+            "Очистить корзину", self.clear,
+        )
+        self.restore_button = icon_button(restore_icon(), "Восстановить", self.restore_selected)
         self.items.currentItemChanged.connect(
             lambda item, _previous: self.restore_button.setEnabled(item is not None)
         )
@@ -1551,8 +1815,7 @@ class Trash(QDialog):
 
     def clear(self):
         dialog = Prompt(self, "Очистка корзины", "Удалить все шаблоны из корзины без возможности восстановления?")
-        dialog.add_action("Отмена", QDialog.DialogCode.Rejected, default=True)
-        dialog.add_action("Очистить корзину", QDialog.DialogCode.Accepted)
+        dialog.add_icon_choices("Очистить корзину", confirm_default=False)
         if dialog.run() != QDialog.DialogCode.Accepted:
             return
         try:
@@ -1573,7 +1836,7 @@ class AppWindows(QObject):
         self.settings = settings
         self.search = Search(store)
         self.home = Home(store, self.edit, self.refresh)
-        self.trash = Trash(store, self.home.restore, self.home.clear_last_deleted)
+        self.trash = None
         self.onboarding = None
         self.tutorial = None
         self.active = None
@@ -1585,17 +1848,48 @@ class AppWindows(QObject):
         self.backup_timer.timeout.connect(self.save_scheduled_backup)
         self.set_taskbar_window(self.search)
         self.set_taskbar_window(self.home)
-        self.set_taskbar_window(self.trash)
         self.search.home_requested.connect(self.show_home)
         self.search.add_requested.connect(lambda folder_id: self.edit(folder_id=folder_id))
         self.home.trash_requested.connect(self.show_trash)
-        self.trash.rejected.connect(self.close_trash)
 
     @staticmethod
     def set_taskbar_window(window):
         window.setWindowFlags(Qt.WindowType.Window | WINDOW_CONTROLS)
 
+    def handle_zoom(self, watched, event):
+        kind = event.type()
+        if kind not in (QEvent.Type.Wheel, QEvent.Type.KeyPress,
+                        QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            return False
+        if not isinstance(watched, QWidget) or not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return False
+        window = watched.window()
+        if window is self.search:
+            preview = self.search.preview
+            target = preview if watched is preview or preview.isAncestorOf(watched) else self.search.results
+        elif window is self.home:
+            target = self.home.names
+        else:
+            return False
+        if kind == QEvent.Type.Wheel:
+            if watched is not target and not target.isAncestorOf(watched):
+                return False
+            delta = event.angleDelta().y() or event.pixelDelta().y()
+            step = 1 if delta > 0 else -1 if delta < 0 else 0
+        elif kind == QEvent.Type.KeyPress:
+            step = {Qt.Key.Key_Left: -1, Qt.Key.Key_Down: -1,
+                    Qt.Key.Key_Right: 1, Qt.Key.Key_Up: 1}.get(event.key(), 0)
+        else:
+            step = {Qt.MouseButton.BackButton: -1, Qt.MouseButton.ForwardButton: 1}.get(event.button(), 0)
+        if not step:
+            return False
+        if kind != QEvent.Type.MouseButtonPress:
+            target.zoom_by(step)
+        return True
+
     def eventFilter(self, watched, event):
+        if self.handle_zoom(watched, event):
+            return True
         if (
             event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease)
             and isinstance(watched, QWidget)
@@ -1646,8 +1940,12 @@ class AppWindows(QObject):
         elif kind == "home":
             window = self.home
         elif kind == "trash":
+            if self.trash is None:
+                self.trash = Trash(self.store, self.home.restore, self.home.clear_last_deleted)
+                self.set_taskbar_window(self.trash)
+                self.trash.rejected.connect(self.close_trash)
             window = self.trash
-            self.trash.refresh()
+            window.refresh()
         elif kind == "onboarding":
             window = self.onboarding
         elif kind in ("intro", "tutorial"):
@@ -1710,6 +2008,7 @@ class AppWindows(QObject):
         self.onboarding = FirstRun(
             self.settings.value("darkTheme", False, type=bool),
             self.settings.value("backupDirectory", "", type=str),
+            icon_button, outline_icon, backup_folder_icon(),
         )
         self.set_taskbar_window(self.onboarding)
         self.onboarding.theme_changed.connect(self.theme_requested)
@@ -1739,7 +2038,7 @@ class AppWindows(QObject):
         if QApplication.activeModalWidget() is not None:
             return
         if self.tutorial is None:
-            self.tutorial = Tutorial()
+            self.tutorial = Tutorial(icon_button, outline_icon)
             self.set_taskbar_window(self.tutorial)
             self.tutorial.completed.connect(self.finish_training)
         self.tutorial.show_step(0)
@@ -1808,9 +2107,22 @@ class AppWindows(QObject):
         dialog = Prompt(parent, "Резервная копия", message)
         disable = 2
         if directory:
-            dialog.add_action("Отключить резервное копирование", disable)
-        dialog.add_action("Закрыть", QDialog.DialogCode.Rejected)
-        dialog.add_action("Выбрать папку", QDialog.DialogCode.Accepted, default=True)
+            disable_icon = outline_icon(
+                ((4, 8), (4, 17), (13, 17), (13, 15)),
+                ((7, 5), (7, 3), (16, 3), (16, 12)),
+                ((3, 3), (17, 17)),
+            )
+            dialog.actions.addWidget(icon_button(
+                disable_icon, "Отключить резервное копирование", lambda: dialog.done(disable),
+            ))
+        close_icon = outline_icon(((5, 5), (15, 15)), ((15, 5), (5, 15)))
+        dialog.actions.addWidget(icon_button(close_icon, "Закрыть", dialog.reject))
+        dark = QApplication.instance().property("darkTheme")
+        folder_icon = backup_folder_icon("#191919" if dark else "#ffffff")
+        choose = icon_button(folder_icon, "Выбрать папку для резервных копий", dialog.accept)
+        choose.setDefault(True)
+        dialog.actions.addWidget(choose)
+        choose.setFocus()
         choice = dialog.run()
         if choice == disable:
             self.settings.remove("backupDirectory")
@@ -1923,8 +2235,8 @@ def main():
     tray.setToolTip("TaskHelper")
     menu = QMenu()
     menu.addAction("Главная", windows.show_home)
-    add_theme_action(menu, app, settings, windows)
     menu.addAction("Обучение", windows.show_training)
+    add_theme_action(menu, app, settings, windows)
     menu.addAction("Резервная копия", windows.show_backup_settings)
     menu.addSeparator()
     menu.addAction("Выход", windows.quit)

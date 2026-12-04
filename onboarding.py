@@ -1,7 +1,7 @@
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QButtonGroup, QDialog, QHBoxLayout, QLabel, QPushButton, QRadioButton,
+    QApplication, QButtonGroup, QDialog, QHBoxLayout, QLabel, QRadioButton,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -15,12 +15,43 @@ def heading():
     return label
 
 
-class FirstRun(QDialog):
+class StepDialog(QDialog):
+    def add_navigation(self, layout, icon_button, outline_icon, skip_label, go_back):
+        self.outline_icon = outline_icon
+        buttons = QHBoxLayout()
+        skip_icon = outline_icon(((3, 5), (8, 10), (3, 15)), ((8, 5), (13, 10), (8, 15)), ((17, 5), (17, 15)))
+        skip = icon_button(skip_icon, skip_label, self.reject)
+        back_icon = outline_icon(((13, 4), (7, 10), (13, 16)))
+        self.back = icon_button(back_icon, "Назад", go_back)
+        self.next = icon_button(outline_icon(((7, 4), (13, 10), (7, 16))), "Далее", self.advance)
+        self.next.setDefault(True)
+        buttons.addWidget(skip)
+        buttons.addStretch()
+        buttons.addWidget(self.back)
+        buttons.addWidget(self.next)
+        layout.addLayout(buttons)
+
+    def set_next_action(self, label, *, final=False):
+        self.next_action = (label, final)
+        stroke = ((4, 10), (8, 14), (16, 6)) if final else ((7, 4), (13, 10), (7, 16))
+        dark = QApplication.instance().property("darkTheme")
+        self.next.setIcon(self.outline_icon(stroke, color="#191919" if dark else "#ffffff"))
+        self.next.setToolTip(label)
+        self.next.setAccessibleName(label)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "next_action"):
+            label, final = self.next_action
+            self.set_next_action(label, final=final)
+
+
+class FirstRun(StepDialog):
     theme_changed = Signal(bool)
     backup_requested = Signal()
     completed = Signal(str)
 
-    def __init__(self, dark, backup_directory=""):
+    def __init__(self, dark, backup_directory, icon_button, outline_icon, backup_folder_icon):
         super().__init__()
         self.setWindowTitle("TaskHelper · Первый запуск")
         self.resize(540, 360)
@@ -42,8 +73,7 @@ class FirstRun(QDialog):
         backup_layout.setContentsMargins(0, 0, 0, 0)
         self.backup_path = QLabel(wordWrap=True)
         self.backup_path.setTextFormat(Qt.TextFormat.PlainText)
-        choose_backup = QPushButton("Выбрать папку", autoDefault=False)
-        choose_backup.clicked.connect(self.backup_requested)
+        choose_backup = icon_button(backup_folder_icon, "Выбрать папку для резервных копий", self.backup_requested.emit)
         backup_layout.addWidget(self.backup_path)
         backup_layout.addWidget(choose_backup, alignment=Qt.AlignmentFlag.AlignLeft)
         backup_layout.addStretch()
@@ -82,18 +112,8 @@ class FirstRun(QDialog):
         actions_layout.addStretch()
         self.pages.addWidget(actions_page)
 
-        buttons = QHBoxLayout()
-        skip = QPushButton("Пропустить настройку", autoDefault=False)
-        skip.clicked.connect(self.reject)
-        self.back = QPushButton("Назад", autoDefault=False)
-        self.back.clicked.connect(lambda: self.show_step(self.pages.currentIndex() - 1))
-        self.next = QPushButton("Далее", default=True)
-        self.next.clicked.connect(self.advance)
-        buttons.addWidget(skip)
-        buttons.addStretch()
-        buttons.addWidget(self.back)
-        buttons.addWidget(self.next)
-        layout.addLayout(buttons)
+        self.add_navigation(layout, icon_button, outline_icon, "Пропустить настройку",
+                            lambda: self.show_step(self.pages.currentIndex() - 1))
         self.rejected.connect(lambda: self.completed.emit("skip"))
         self.set_backup_directory(backup_directory)
         self.show_step(0)
@@ -105,7 +125,7 @@ class FirstRun(QDialog):
         self.backup_directory = directory
         self.backup_path.setText(directory or "Папка пока не выбрана")
         if self.pages.currentIndex() == 0:
-            self.next.setText("Далее" if directory else "Продолжить без копии")
+            self.set_next_action("Далее" if directory else "Продолжить без копии")
 
     def show_step(self, index):
         steps = (
@@ -118,11 +138,12 @@ class FirstRun(QDialog):
         title, description = steps[index]
         self.title.setText(title)
         self.description.setText(description)
-        self.back.setVisible(index > 0)
+        self.back.setEnabled(index > 0)
         if index == 0 and not self.backup_directory:
-            self.next.setText("Продолжить без копии")
+            self.set_next_action("Продолжить без копии")
         else:
-            self.next.setText("Продолжить" if index == len(steps) - 1 else "Далее")
+            final = index == len(steps) - 1
+            self.set_next_action("Продолжить" if final else "Далее", final=final)
 
     def advance(self):
         index = self.pages.currentIndex()
@@ -132,7 +153,7 @@ class FirstRun(QDialog):
             self.completed.emit(self.actions[self.action_choices.checkedId()][0])
 
 
-class Tutorial(QDialog):
+class Tutorial(StepDialog):
     completed = Signal()
 
     LESSONS = (
@@ -167,7 +188,7 @@ class Tutorial(QDialog):
          "Пункт «Обучение» открывает этот обзор снова."),
     )
 
-    def __init__(self):
+    def __init__(self, icon_button, outline_icon):
         super().__init__()
         self.setWindowTitle("TaskHelper · Обучение")
         self.resize(560, 330)
@@ -181,18 +202,8 @@ class Tutorial(QDialog):
         layout.addWidget(self.progress)
         layout.addWidget(self.title)
         layout.addWidget(self.description, 1, Qt.AlignmentFlag.AlignTop)
-        buttons = QHBoxLayout()
-        skip = QPushButton("Пропустить обучение", autoDefault=False)
-        skip.clicked.connect(self.reject)
-        self.back = QPushButton("Назад", autoDefault=False)
-        self.back.clicked.connect(lambda: self.show_step(self.index - 1))
-        self.next = QPushButton("Далее", default=True)
-        self.next.clicked.connect(self.advance)
-        buttons.addWidget(skip)
-        buttons.addStretch()
-        buttons.addWidget(self.back)
-        buttons.addWidget(self.next)
-        layout.addLayout(buttons)
+        self.add_navigation(layout, icon_button, outline_icon, "Пропустить обучение",
+                            lambda: self.show_step(self.index - 1))
         self.rejected.connect(self.completed)
         self.show_step(0)
 
@@ -203,7 +214,8 @@ class Tutorial(QDialog):
         self.title.setText(title)
         self.description.setText(description)
         self.back.setEnabled(index > 0)
-        self.next.setText("Готово" if index == len(self.LESSONS) - 1 else "Далее")
+        final = index == len(self.LESSONS) - 1
+        self.set_next_action("Готово" if final else "Далее", final=final)
 
     def advance(self):
         if self.index == len(self.LESSONS) - 1:

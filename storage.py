@@ -240,16 +240,21 @@ class TemplateStore:
             raise ValueError("Шаблон уже недоступен")
 
     def move_template(self, template_id, folder_id, anchor=None, after=False):
-        if anchor == template_id:
+        self.move_templates([template_id], folder_id, anchor, after)
+
+    def move_templates(self, template_ids, folder_id, anchor=None, after=False):
+        if anchor in template_ids:
             return
-        template = self.info(template_id)
-        if template is None:
-            return
-        order = [item.id for item in self.search(folder=folder_id) if item.id != template_id]
-        index = order.index(anchor) + int(after) if anchor in order else len(order)
-        order.insert(index, template_id)
         with self.db:
-            self._place(template_id, self._unique_name(template.name, folder_id, template_id), folder_id)
+            moving = {key: template for key in dict.fromkeys(template_ids) if (template := self.info(key)) is not None}
+            if not moving:
+                return
+            order = [item.id for item in self.search(folder=folder_id) if item.id not in moving]
+            index = order.index(anchor) + int(after) if anchor in order else len(order)
+            order[index:index] = moving
+            for key, template in moving.items():
+                name = self._unique_name(template.name, folder_id, key)
+                self._place(key, name, folder_id)
             self.db.executemany(
                 "UPDATE templates SET sort_order = ? WHERE id = ?", enumerate(order, 1),
             )
@@ -266,12 +271,21 @@ class TemplateStore:
             )
 
     def delete(self, template_id):
+        deleted = self.delete_templates([template_id])
+        return deleted[0][0] if deleted else None
+
+    def delete_templates(self, template_ids):
+        deleted = []
+        timestamp = time.time_ns()
         with self.db:
-            row = self.db.execute(
-                "UPDATE templates SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING id",
-                (time.time_ns(), template_id),
-            ).fetchone()
-            return row[0] if row else None
+            for key in template_ids:
+                row = self.db.execute(
+                    "UPDATE templates SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING id, name",
+                    (timestamp, key),
+                ).fetchone()
+                if row is not None:
+                    deleted.append(row)
+        return deleted
 
     def delete_folder(self, folder_id, with_templates=False):
         with self.db:
@@ -299,19 +313,23 @@ class TemplateStore:
             self.db.execute("DELETE FROM templates WHERE deleted_at IS NOT NULL")
 
     def restore(self, template_id, name):
-        name = name.strip()
-        if not name:
-            raise ValueError("Введите название шаблона")
+        self.restore_templates([(template_id, name)])
+
+    def restore_templates(self, templates):
         with self.db:
-            row = self.db.execute(
-                "SELECT folder_id FROM templates WHERE id = ? AND deleted_at IS NOT NULL", (template_id,)
-            ).fetchone()
-            if row is not None:
-                name = self._unique_name(name, row[0])
-                self.db.execute(
-                    "UPDATE templates SET name = ?, name_key = ?, deleted_at = NULL WHERE id = ?",
-                    (name, name.casefold(), template_id),
-                )
+            for template_id, name in templates:
+                name = name.strip()
+                if not name:
+                    raise ValueError("Введите название шаблона")
+                row = self.db.execute(
+                    "SELECT folder_id FROM templates WHERE id = ? AND deleted_at IS NOT NULL", (template_id,)
+                ).fetchone()
+                if row is not None:
+                    name = self._unique_name(name, row[0])
+                    self.db.execute(
+                        "UPDATE templates SET name = ?, name_key = ?, deleted_at = NULL WHERE id = ?",
+                        (name, name.casefold(), template_id),
+                    )
 
     @staticmethod
     def _read_json(path):
@@ -407,10 +425,14 @@ class TemplateStore:
 
     def backup_json(self, directory, preserve_existing=False):
         current = directory / BACKUP_FILENAME
+        pending = directory / ".taskhelper-backup-pending"
+        if pending.is_dir():
+            self._publish_backup(directory, pending)
         if preserve_existing and current.is_file():
             return
         with TemporaryDirectory(prefix=".taskhelper-backup-", dir=directory) as temporary:
-            stage = Path(temporary)
+            stage = Path(temporary) / "snapshot"
+            stage.mkdir()
             snapshot = stage / BACKUP_FILENAME
             self.export_json(snapshot, backup=True)
             if not current.is_file():
@@ -426,11 +448,17 @@ class TemplateStore:
             if previous.is_file():
                 self._stage_backup(previous, staged_older)
 
-            # Keep published history intact until the new snapshot is in place.
-            snapshot.replace(current)
-            if staged_older.is_file():
-                staged_older.replace(directory / BACKUP_OLDER)
-            staged_previous.replace(previous)
+            # Keep staged history across retries until every replacement succeeds.
+            stage.rename(pending)
+            self._publish_backup(directory, pending)
+
+    @staticmethod
+    def _publish_backup(directory, pending):
+        for filename in (BACKUP_FILENAME, BACKUP_OLDER, BACKUP_PREVIOUS):
+            staged = pending / filename
+            if staged.is_file():
+                staged.replace(directory / filename)
+        pending.rmdir()
 
     @staticmethod
     def _stage_backup(source, staged):
