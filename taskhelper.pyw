@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import math
 import os
+import re
 import sys
 from ctypes import wintypes
 from pathlib import Path
@@ -10,17 +11,17 @@ from sqlite3 import Error as SQLiteError
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter, QEvent, QLibraryInfo, QLockFile,
-    QObject, QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
+    QObject, QPoint, QRect, QSettings, QSignalBlocker, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QCursor, QDesktopServices, QDrag, QFont, QIcon, QImage, QKeySequence,
-    QPainter, QPainterPath, QPalette, QPen, QPixmap, QShortcut, QTextImageFormat,
+    QColor, QCursor, QDesktopServices, QDrag, QFont, QIcon, QIconEngine, QImage, QKeySequence,
+    QPainter, QPainterPath, QPalette, QPen, QPixmap, QShortcut, QTextCharFormat, QTextCursor, QTextImageFormat,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QPushButton, QSplitter, QStackedWidget,
-    QStyle, QSystemTrayIcon, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMenu, QPushButton, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOption,
+    QSystemTrayIcon, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from storage import BACKUP_FILENAME, TemplateStore
@@ -33,79 +34,156 @@ ROOT = Path(__file__).resolve().parent
 HOTKEY_ID = 1
 PREVIEW_COPY_FORMAT = "application/x-taskhelper-preview-selection"
 BACKUP_DELAY_MS = 3000
+MAIN_WINDOW_SIZE = (640, 400)
 FOLDER_ROLE = Qt.ItemDataRole.UserRole
 TEMPLATE_ROLE = Qt.ItemDataRole.UserRole + 1
+WINDOW_CONTROLS = (
+    Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowSystemMenuHint
+    | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint
+)
 STYLE = """
-QDialog { background: #f4f6fb; color: #17213a; }
+QDialog { background: #f1f4f7; color: #203142; }
 QComboBox, QLineEdit, QListWidget, QTextEdit, QTreeWidget {
-    background: white; color: #17213a; border: 1px solid #d6deed;
-    border-radius: 9px; padding: 8px; selection-background-color: #3c55ca; selection-color: white;
+    background: #eaf0f5; color: #203142; border: 1px solid #cfd9e4;
+    border-radius: 9px; padding: 8px; selection-background-color: #d3e2ef; selection-color: #203142;
+}
+QTextEdit { background: white; color: #17213a; selection-background-color: #c2d3e5; selection-color: #17213a; }
+QComboBox:focus, QLineEdit:focus { border-color: #456481; }
+QComboBox#folderPicker { padding-right: 32px; }
+QComboBox#folderPicker::drop-down { width: 30px; border: 0; }
+QComboBox#folderPicker::down-arrow { image: none; width: 0; height: 0; }
+QComboBox#folderPicker QAbstractItemView { outline: none; }
+QComboBox#folderPicker QAbstractItemView::item:selected {
+    background: #d3e2ef; color: #203142; border: 0;
 }
 QListWidget::item { padding: 5px; }
+QTreeWidget { outline: none; }
+QTreeWidget#homeTree { padding-bottom: 26px; }
 QTreeWidget::item { min-height: 25px; }
-QPushButton { background: #e4e9fa; color: #152047; border: 0;
+QScrollBar { background: #e3eaf1; }
+QScrollBar:vertical { width: 10px; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar::handle { background: #73869a; border-radius: 5px; }
+QScrollBar::handle:vertical { min-height: 24px; }
+QScrollBar::handle:horizontal { min-width: 24px; }
+QScrollBar::handle:hover { background: #5a7087; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QPushButton { background: #e3eaf1; color: #203142; border: 0;
               border-radius: 8px; padding: 8px 13px; }
-QPushButton:hover { background: #cfd9f8; }
-QPushButton:checked { background: #3a50c2; color: white; }
-QPushButton:default { background: #3a50c2; color: white; }
-QPushButton:disabled { color: #6b7182; background: #e9ebf1; }
+QPushButton:hover { background: #d3e2ef; }
+QPushButton:checked, QPushButton:default { background: #456481; color: white; }
+QPushButton:disabled { color: #647284; background: #eaf0f5; }
 QPushButton#templatesButton { padding: 0; border: 1px solid transparent; }
-QPushButton#templatesButton:focus { border-color: #3a50c2; }
+QPushButton#templatesButton:focus { border-color: #456481; }
 QPushButton[iconOnly="true"] { padding: 0; border: 1px solid transparent; }
-QPushButton[iconOnly="true"]:focus { border-color: #3a50c2; }
-QLabel#searchStateMessage { color: #17213a; }
+QPushButton[iconOnly="true"]:focus { border-color: #456481; }
+QLabel#searchStateMessage { color: #203142; }
 QLabel#dialogMessage { color: #000000; font-weight: normal; }
-QLabel#folderTitle { color: #17213a; font-weight: bold; }
-QWidget[toolGroup="true"] { background: #e9edf8; border: 1px solid #d6deed; border-radius: 10px; }
+QLabel#folderTitle { color: #203142; font-weight: bold; }
+QLabel#authorCredit { color: #536577; }
+QLabel#transientNotice {
+    background: #eaf0f5; color: #203142; border: 1px solid #cfd9e4;
+    border-radius: 8px; padding: 5px 10px 5px 30px; font-weight: normal;
+}
+QLabel#startupNotice {
+    background: #eaf0f5; color: #203142; border: 1px solid #cfd9e4;
+    font-weight: bold; padding: 7px 12px;
+}
+QWidget[toolGroup="true"] { background: #eaf0f5; border: 1px solid #cfd9e4; border-radius: 10px; }
+QMenu { background: #f1f4f7; color: #203142; border: 1px solid #cfd9e4; }
+QMenu::item:selected { background: #d3e2ef; color: #203142; }
+QMenu::separator { height: 1px; background: #cfd9e4; margin: 4px 8px; }
+QToolTip { background: #f1f4f7; color: #203142; border: 1px solid #cfd9e4; }
 """
 DARK_STYLE = """
-QDialog { background: #192133; color: #e6ecfa; }
+QDialog { background: #191919; color: #eeeeee; }
 QComboBox, QLineEdit, QListWidget, QTreeWidget {
-    background: #222c41; color: #e6ecfa; border-color: #414f69;
-    selection-background-color: #3d59b6;
+    background: #272727; color: #eeeeee; border-color: #454545;
+    selection-background-color: #454545; selection-color: #ffffff;
 }
-QPushButton { background: #2b3750; color: #e6ecfa; }
-QPushButton:hover { background: #35435e; }
-QPushButton:checked, QPushButton:default { background: #405cbe; color: white; }
-QPushButton:disabled { background: #263045; color: #9caac5; }
-QPushButton#templatesButton:focus, QPushButton[iconOnly="true"]:focus { border-color: #a4b8ff; }
-QLabel#searchStateMessage, QLabel#dialogMessage, QLabel#folderTitle { color: #e6ecfa; }
-QWidget[toolGroup="true"] { background: #20293d; border-color: #414f69; }
-QMenu { background: #222c41; color: #e6ecfa; border: 1px solid #414f69; }
-QMenu::item:selected { background: #3d59b6; color: white; }
-QMenu::separator { height: 1px; background: #414f69; margin: 4px 8px; }
-QToolTip { background: #293650; color: #e6ecfa; border: 1px solid #566789; }
+QComboBox, QLineEdit { background: #1d1d1d; border-color: #747474; }
+QComboBox:focus, QLineEdit:focus { border-color: #bac3d1; }
+QComboBox#folderPicker QAbstractItemView::item:selected { background: #454545; color: #ffffff; }
+QScrollBar { background: #363636; }
+QScrollBar::handle { background: #8695a5; }
+QScrollBar::handle:hover { background: #687b8f; }
+QPushButton { background: #272727; color: #eeeeee; }
+QPushButton:hover { background: #454545; }
+QPushButton:checked, QPushButton:default { background: #bac3d1; color: #191919; }
+QPushButton:disabled { background: #1d1d1d; color: #858585; }
+QPushButton#templatesButton:focus, QPushButton[iconOnly="true"]:focus { border-color: #bac3d1; }
+QLabel#searchStateMessage, QLabel#dialogMessage, QLabel#folderTitle { color: #eeeeee; }
+QLabel#authorCredit { color: #a7b3c2; }
+QLabel#transientNotice { background: #272727; color: #eeeeee; border-color: #454545; }
+QLabel#startupNotice { background: #272727; color: #eeeeee; border-color: #454545; }
+QWidget[toolGroup="true"] { background: #1d1d1d; border-color: #454545; }
+QMenu { background: #1d1d1d; color: #eeeeee; border: 1px solid #454545; }
+QMenu::item:selected { background: #454545; color: white; }
+QMenu::separator { height: 1px; background: #454545; margin: 4px 8px; }
+QToolTip { background: #272727; color: #eeeeee; border: 1px solid #747474; }
 """
+
+
+class CaptionStyle(QObject):
+    CAPTION_COLOR = 35
+    TEXT_COLOR = 36
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Show and isinstance(watched, QDialog):
+            self.apply(watched, bool(QApplication.instance().property("darkTheme")))
+        return super().eventFilter(watched, event)
+
+    @classmethod
+    def apply(cls, window, dark):
+        if QApplication.platformName() != "windows" or not window.isWindow():
+            return
+        if window.windowFlags() & Qt.WindowType.FramelessWindowHint:
+            return
+        handle = wintypes.HWND(int(window.winId()))
+        caption = "#272727" if dark else "#e3eaf1"
+        text = "#eeeeee" if dark else "#203142"
+        for attribute, hex_color in ((cls.CAPTION_COLOR, caption), (cls.TEXT_COLOR, text)):
+            color = QColor(hex_color)
+            # COLORREF stores the red channel in the least significant byte.
+            value = wintypes.DWORD(color.red() | color.green() << 8 | color.blue() << 16)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                handle, wintypes.DWORD(attribute), ctypes.byref(value), ctypes.sizeof(value)
+            )
 
 
 def apply_theme(app, dark):
     palette = app.style().standardPalette()
     roles = QPalette.ColorRole
     colors = {
-        roles.Window: ("#f4f6fb", "#192133"),
-        roles.Base: ("#ffffff", "#222c41"),
-        roles.AlternateBase: ("#edf1f9", "#262f46"),
-        roles.WindowText: ("#17213a", "#e6ecfa"),
-        roles.Text: ("#17213a", "#e6ecfa"),
-        roles.Button: ("#e4e9fa", "#2b3750"),
-        roles.ButtonText: ("#152047", "#e6ecfa"),
-        roles.PlaceholderText: ("#5c687e", "#aab7cf"),
-        roles.Highlight: ("#3c55ca", "#3d59b6"),
-        roles.HighlightedText: ("#ffffff", "#ffffff"),
-        roles.ToolTipBase: ("#ffffff", "#293650"),
-        roles.ToolTipText: ("#17213a", "#e6ecfa"),
+        roles.Window: ("#f1f4f7", "#191919"),
+        roles.Base: ("#eaf0f5", "#272727"),
+        roles.AlternateBase: ("#e3eaf1", "#1d1d1d"),
+        roles.WindowText: ("#203142", "#eeeeee"),
+        roles.Text: ("#203142", "#eeeeee"),
+        roles.Button: ("#e3eaf1", "#272727"),
+        roles.ButtonText: ("#203142", "#eeeeee"),
+        roles.PlaceholderText: ("#536577", "#aaaaaa"),
+        roles.Highlight: ("#d3e2ef", "#454545"),
+        roles.HighlightedText: ("#203142", "#ffffff"),
+        roles.ToolTipBase: ("#f1f4f7", "#272727"),
+        roles.ToolTipText: ("#203142", "#eeeeee"),
     }
     for role, choices in colors.items():
         palette.setColor(role, QColor(choices[dark]))
     for role in (roles.Text, roles.WindowText, roles.ButtonText):
-        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#9caac5" if dark else "#6b7182"))
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#858585" if dark else "#647284"))
+    app.setProperty("darkTheme", dark)
     app.setPalette(palette)
     app.setStyleSheet(STYLE + DARK_STYLE if dark else STYLE)
+    for window in app.topLevelWidgets():
+        if isinstance(window, QDialog) and window.isVisible():
+            CaptionStyle.apply(window, dark)
 
 
 def add_theme_action(menu, app, settings, windows):
     action = menu.addAction("Тёмная тема")
-    checkmark = outline_icon(((4, 10), (8, 14), (16, 6)), color="#f1f5ff")
+    checkmark = outline_icon(((4, 10), (8, 14), (16, 6)), color="#eeeeee")
     action.setIconVisibleInMenu(True)
 
     def show_checkmark(dark):
@@ -130,7 +208,7 @@ def add_theme_action(menu, app, settings, windows):
 
 class Prompt(QDialog):
     def __init__(self, parent, title, text):
-        super().__init__(parent)
+        super().__init__(parent, Qt.WindowType.Dialog | WINDOW_CONTROLS)
         self.setWindowTitle(title)
         self.setMinimumWidth(310)
         self.content = QVBoxLayout(self)
@@ -167,13 +245,25 @@ class Prompt(QDialog):
         dialog.run()
 
     @classmethod
-    def ask_name(cls, parent, title, text, name):
+    def ask_name(cls, parent, title, text, name, *, confirm_label=None):
         dialog = cls(parent, title, text)
         field = QLineEdit(name)
         field.setAccessibleName("Название шаблона")
         dialog.content.insertWidget(1, field)
-        dialog.add_action("Отмена", cls.DialogCode.Rejected)
-        dialog.add_action("ОК", cls.DialogCode.Accepted, default=True)
+        if confirm_label is None:
+            dialog.add_action("Отмена", cls.DialogCode.Rejected)
+            dialog.add_action("ОК", cls.DialogCode.Accepted, default=True)
+        else:
+            dark = QApplication.instance().property("darkTheme")
+            cross = outline_icon(((5, 5), (15, 15)), ((15, 5), (5, 15)),
+                                 color="#eeeeee" if dark else "#203142")
+            check = outline_icon(((4, 10), (8, 14), (16, 6)),
+                                 color="#191919" if dark else "#ffffff")
+            cancel = icon_button(cross, "Отмена", dialog.reject)
+            confirm = icon_button(check, confirm_label, dialog.accept)
+            confirm.setDefault(True)
+            dialog.actions.addWidget(cancel)
+            dialog.actions.addWidget(confirm)
         field.setFocus()
         field.selectAll()
         accepted = dialog.exec() == cls.DialogCode.Accepted
@@ -182,21 +272,47 @@ class Prompt(QDialog):
         return name, accepted
 
 
-def line_icon(outline, color="#607bd4"):
-    pixmap = QPixmap(40, 40)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    pixmap.setDevicePixelRatio(2)
-    with QPainter(pixmap) as painter:
+class LineIconEngine(QIconEngine):
+    def __init__(self, outline, color):
+        super().__init__()
+        self.outline = outline
+        self.color = color
+
+    def clone(self):
+        return LineIconEngine(self.outline, self.color)
+
+    def paint(self, painter, rect, mode, state):
+        color = self.color
+        if color is None:
+            if QApplication.instance().property("darkTheme"):
+                color = "#858585" if mode == QIcon.Mode.Disabled else "#eeeeee"
+            else:
+                color = "#647284" if mode == QIcon.Mode.Disabled else "#456481"
+        size = min(rect.width(), rect.height())
+        painter.save()
+        painter.translate(rect.x() + (rect.width() - size) / 2, rect.y() + (rect.height() - size) / 2)
+        painter.scale(size / 20, size / 20)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         pen = QPen(QColor(color), 1.65)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
-        painter.drawPath(outline)
-    return QIcon(pixmap)
+        painter.drawPath(self.outline)
+        painter.restore()
+
+    def pixmap(self, size, mode, state):
+        pixmap = QPixmap(size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        with QPainter(pixmap) as painter:
+            self.paint(painter, QRect(QPoint(), size), mode, state)
+        return pixmap
 
 
-def outline_icon(*strokes, color="#607bd4"):
+def line_icon(outline, color=None):
+    return QIcon(LineIconEngine(outline, color))
+
+
+def outline_icon(*strokes, color=None):
     outline = QPainterPath()
     for (x, y), *points in strokes:
         outline.moveTo(x, y)
@@ -214,6 +330,7 @@ def home_icon():
 
 def icon_button(icon, tooltip, callback):
     button = QPushButton(autoDefault=False)
+    button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     button.setProperty("iconOnly", True)
     button.setIcon(icon)
     button.setIconSize(QSize(20, 20))
@@ -268,6 +385,7 @@ class GlobalHotkey(QAbstractNativeEventFilter):
 
 class RichText(QTextEdit):
     clicked = Signal(QPoint)
+    URL_PATTERN = re.compile(r"(?<!\w)https?\\?://[^\s<>\"\uFFFC]+", re.IGNORECASE)
 
     def __init__(self, **properties):
         super().__init__(**properties)
@@ -278,8 +396,8 @@ class RichText(QTextEdit):
             (QPalette.ColorRole.PlaceholderText, "#5c687e"),
             (QPalette.ColorRole.Link, "#1744ac"),
             (QPalette.ColorRole.LinkVisited, "#6538a2"),
-            (QPalette.ColorRole.Highlight, "#3c55ca"),
-            (QPalette.ColorRole.HighlightedText, "#ffffff"),
+            (QPalette.ColorRole.Highlight, "#c2d3e5"),
+            (QPalette.ColorRole.HighlightedText, "#17213a"),
         ):
             palette.setColor(role, QColor(color))
         self.setPalette(palette)
@@ -306,7 +424,74 @@ class RichText(QTextEdit):
                 image = image.toImage()
             if isinstance(image, QImage) and self.insert_image(image):
                 return
-        super().insertFromMimeData(source)
+        cursor = self.textCursor()
+        first = self.document().findBlock(cursor.selectionStart())
+        cursor.beginEditBlock()
+        try:
+            super().insertFromMimeData(source)
+            self.linkify(first, self.textCursor().block())
+        finally:
+            cursor.endEditBlock()
+
+    def keyPressEvent(self, event):
+        if self.isReadOnly() or not (event.text().isspace() and event.key() != Qt.Key.Key_Tab):
+            super().keyPressEvent(event)
+            return
+        cursor = self.textCursor()
+        first = self.document().findBlock(cursor.selectionStart())
+        cursor.beginEditBlock()
+        try:
+            super().keyPressEvent(event)
+            self.linkify(first, self.textCursor().block())
+        finally:
+            cursor.endEditBlock()
+
+    def linkify(self, first=None, last=None):
+        document = self.document()
+        block = document.begin() if first is None else first
+        cursor = QTextCursor(document)
+        cursor.beginEditBlock()
+        try:
+            while block.isValid():
+                self.linkify_block(block, cursor)
+                if block == last:
+                    break
+                block = block.next()
+        finally:
+            cursor.endEditBlock()
+
+    def linkify_block(self, block, cursor):
+        text = block.text()
+        matches = list(self.URL_PATTERN.finditer(text))
+        if not matches:
+            return
+        anchors = []
+        fragments = block.begin()
+        while not fragments.atEnd():
+            fragment = fragments.fragment()
+            if fragment.charFormat().isAnchor():
+                anchors.append((fragment.position(), fragment.position() + fragment.length()))
+            fragments += 1
+        for match in matches:
+            address = match.group().rstrip(".,;:!?")
+            for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+                while address.endswith(closing) and address.count(closing) > address.count(opening):
+                    address = address[:-1]
+            url = QUrl(address.replace(r"\:", ":", 1))
+            if not url.isValid() or not url.host():
+                continue
+            start = block.position() + len(text[:match.start()].encode("utf-16-le")) // 2
+            end = start + len(address.encode("utf-16-le")) // 2
+            if any(start < right and end > left for left, right in anchors):
+                continue
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setAnchor(True)
+            fmt.setAnchorHref(url.toString())
+            fmt.setFontUnderline(True)
+            fmt.setForeground(self.palette().color(QPalette.ColorRole.Link))
+            cursor.mergeCharFormat(fmt)
 
     def copy_template(self):
         cursor = self.textCursor()
@@ -357,6 +542,36 @@ class RichText(QTextEdit):
         return distance < QApplication.startDragDistance()
 
 
+class FolderPicker(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("folderPicker")
+        self.setItemDelegate(QStyledItemDelegate(self))
+        self.view().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self.update()
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = QApplication.instance().property("darkTheme")
+        pen = QPen(QColor("#bac3d1" if dark else "#456481"), 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.translate(self.width() - 16.5, self.height() / 2)
+        direction = -1 if self.view().isVisible() else 1
+        path = QPainterPath()
+        path.moveTo(-4, -2 * direction)
+        path.lineTo(0, 2 * direction)
+        path.lineTo(4, -2 * direction)
+        painter.drawPath(path)
+
+
 class Editor(QDialog):
     saved = Signal()
 
@@ -370,7 +585,7 @@ class Editor(QDialog):
         self.setWindowTitle("Новый шаблон" if name is None else "Редактирование шаблона")
         self.resize(690, 480)
         layout = QVBoxLayout(self)
-        self.folder = QComboBox()
+        self.folder = FolderPicker()
         self.folder.setAccessibleName("Папка")
         self.folder.addItem("Без папки", None)
         for item_id, folder_name in store.folders():
@@ -386,8 +601,8 @@ class Editor(QDialog):
         self.text = RichText()
         self.text.setPlaceholderText("Введите текст шаблона")
         toolbar = QHBoxLayout()
-        self.bold = self.format_button("Жирный", "Ctrl+B", self.toggle_bold)
-        self.underline = self.format_button("Подчеркнуть", "Ctrl+U", self.toggle_underline)
+        self.bold = self.format_button("Ж", "Жирный", "Ctrl+B", self.toggle_bold)
+        self.underline = self.format_button("Ч", "Подчеркнуть", "Ctrl+U", self.toggle_underline)
         bold_font = self.bold.font()
         bold_font.setBold(True)
         self.bold.setFont(bold_font)
@@ -403,15 +618,30 @@ class Editor(QDialog):
         if name is not None:
             self.text.setHtml(store.get(template_id))
         self.text.document().setModified(False)
-        save = QPushButton("Добавить" if name is None else "Сохранить")
-        save.clicked.connect(self.save)
-        layout.addWidget(save, alignment=Qt.AlignmentFlag.AlignRight)
+        if name is None:
+            save = QPushButton("Добавить")
+            save.clicked.connect(self.save)
+            layout.addWidget(save, alignment=Qt.AlignmentFlag.AlignRight)
+        else:
+            save = icon_button(
+                outline_icon(
+                    ((3, 3), (14, 3), (17, 6), (17, 17), (3, 17), (3, 3)),
+                    ((6, 3), (6, 8), (13, 8), (13, 3)),
+                    ((6, 17), (6, 12), (14, 12), (14, 17)),
+                ),
+                "Сохранить шаблон", self.save,
+            )
+            toolbar.addWidget(save)
         self.text.setFocus()
 
-    def format_button(self, label, shortcut, callback):
-        button = QPushButton(label, checkable=True, autoDefault=False)
+    def format_button(self, glyph, label, shortcut, callback):
+        button = QPushButton(glyph, checkable=True, autoDefault=False)
+        button.setProperty("iconOnly", True)
+        button.setFixedSize(36, 36)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         button.setShortcut(QKeySequence(shortcut))
-        button.setToolTip(shortcut)
+        button.setToolTip(label)
+        button.setAccessibleName(label)
         button.clicked.connect(callback)
         return button
 
@@ -437,10 +667,14 @@ class Editor(QDialog):
             return False
         name = self.name or ""
         while True:
-            name, ok = Prompt.ask_name(self, "Название шаблона", "Введите уникальное название.", name)
+            name, ok = Prompt.ask_name(
+                self, "Название шаблона", "Введите уникальное название.", name,
+                confirm_label="Подтвердить название",
+            )
             if not ok:
                 return False
             try:
+                self.text.linkify()
                 self.store.save(name, self.text.toHtml(), self.template_id, folder_id=self.folder.currentData())
             except ValueError as error:
                 Prompt.inform(self, "Название шаблона", str(error))
@@ -471,7 +705,7 @@ class Editor(QDialog):
 
 
 class TransientNotice(QLabel):
-    def __init__(self, message, duration=1600):
+    def __init__(self, message, duration=1600, *, style_name="transientNotice"):
         super().__init__(message)
         self.duration = duration
         self.setWindowFlags(
@@ -482,12 +716,21 @@ class TransientNotice(QLabel):
             | Qt.WindowType.WindowTransparentForInput
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setStyleSheet("background: #17213a; color: white; font-weight: bold; padding: 7px 12px;")
+        self.setObjectName(style_name)
         self.adjustSize()
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.hide)
+        self.follow_timer = QTimer(self, interval=16, timerType=Qt.TimerType.PreciseTimer)
+        self.follow_timer.timeout.connect(self.position_at_cursor)
 
-    def show_near(self, position):
+    def show_following_cursor(self):
+        self.adjustSize()
+        self.position_at_cursor()
+        self.show_at(self.pos())
+        self.follow_timer.start()
+
+    def position_at_cursor(self):
+        position = QCursor.pos()
         screen = QApplication.screenAt(position) or QApplication.primaryScreen()
         area = screen.availableGeometry()
         x = position.x() + 14
@@ -496,9 +739,12 @@ class TransientNotice(QLabel):
             x = position.x() - self.width() - 8
         if y + self.height() > area.y() + area.height():
             y = position.y() - self.height() - 8
-        self.show_at(QPoint(max(area.left(), x), max(area.top(), y)))
+        target = QPoint(max(area.left(), x), max(area.top(), y))
+        if self.pos() != target:
+            self.move(target)
 
     def show_bottom_right(self):
+        self.adjustSize()
         area = QApplication.primaryScreen().availableGeometry()
         margin = 16
         self.show_at(QPoint(area.right() + 1 - self.width() - margin,
@@ -509,6 +755,31 @@ class TransientNotice(QLabel):
         self.show()
         self.timer.start(self.duration)
 
+    def hideEvent(self, event):
+        self.follow_timer.stop()
+        self.timer.stop()
+        super().hideEvent(event)
+
+
+class CopyNotice(TransientNotice):
+    def __init__(self):
+        super().__init__("Скопировано")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.check_icons = tuple(
+            outline_icon(((4, 10), (8, 14), (16, 6)), color=color)
+            for color in ("#456481", "#bac3d1")
+        )
+
+    def paintEvent(self, event):
+        option = QStyleOption()
+        option.initFrom(self)
+        with QPainter(self) as painter:
+            self.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, option, painter, self)
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            dark = bool(QApplication.instance().property("darkTheme"))
+            self.check_icons[dark].paint(painter, QRect(9, (self.height() - 16) // 2, 16, 16))
+
 
 def raise_window(window):
     if window.isMinimized():
@@ -518,6 +789,40 @@ def raise_window(window):
     window.activateWindow()
 
 
+def tree_folder_icon(expanded):
+    outline = ((2, 17), (2, 5), (7, 5), (9, 7), (15, 7))
+    if expanded:
+        return outline_icon(outline, ((2, 17), (5, 10), (18, 10), (15, 17), (2, 17)))
+    return outline_icon((*outline, (17, 7), (17, 17), (2, 17)))
+
+
+def tree_document_icon(recent=False):
+    if not recent:
+        return outline_icon(
+            ((4, 18), (4, 2), (11, 2), (16, 7), (16, 18), (4, 18)),
+            ((11, 2), (11, 7), (16, 7)), ((7, 10), (13, 10)), ((7, 14), (13, 14)),
+        )
+    path = QPainterPath()
+    path.moveTo(7.5, 18)
+    path.lineTo(2.5, 18)
+    path.lineTo(2.5, 2)
+    path.lineTo(9, 2)
+    path.lineTo(13, 6)
+    path.lineTo(13, 8)
+    path.moveTo(9, 2)
+    path.lineTo(9, 6)
+    path.lineTo(13, 6)
+    path.moveTo(5, 9)
+    path.lineTo(8, 9)
+    path.moveTo(5, 12)
+    path.lineTo(7, 12)
+    path.addEllipse(10, 10, 8.5, 8.5)
+    path.moveTo(14.25, 12)
+    path.lineTo(14.25, 14.25)
+    path.lineTo(16.1, 15)
+    return line_icon(path)
+
+
 def fill_template_tree(tree, store, query, expanded, recent_ids=()):
     all_folders = store.folders()
     matching_folders = {folder_id for folder_id, _ in store.folders(query)} if query else ()
@@ -525,19 +830,16 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
     parents = {item.folder_id for item in template_rows if item.folder_id is not None}
     folder_items = {}
     template_items = {}
-    folder_icon = tree.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
-    clock = QPainterPath()
-    clock.addEllipse(3, 3, 14, 14)
-    clock.moveTo(10, 6)
-    clock.lineTo(10, 10)
-    clock.lineTo(13, 11)
-    recent_icon = line_icon(clock) if recent_ids else None
+    closed_folder = tree_folder_icon(False)
+    open_folder = tree_folder_icon(True)
+    document = tree_document_icon()
+    recent_document = tree_document_icon(recent=True) if recent_ids else None
     tree.clear()
     for folder_id, name in all_folders:
         if query and folder_id not in matching_folders and folder_id not in parents:
             continue
         item = QTreeWidgetItem(tree, [name])
-        item.setIcon(0, folder_icon)
+        item.setIcon(0, closed_folder)
         item.setData(0, FOLDER_ROLE, folder_id)
         item.setToolTip(0, "Щёлкните, чтобы развернуть или свернуть папку")
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
@@ -546,12 +848,16 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
         parent = tree if template.folder_id is None else folder_items[template.folder_id]
         item = QTreeWidgetItem(parent, [template.name])
         item.setData(0, TEMPLATE_ROLE, template.id)
-        if template.id in recent_ids:
-            item.setIcon(0, recent_icon)
+        recent = template.id in recent_ids
+        item.setIcon(0, recent_document if recent else document)
+        if recent:
             item.setToolTip(0, f"Недавно использован: {template.name}")
         template_items[template.id] = item
     for folder_id, item in folder_items.items():
-        item.setExpanded(bool(query) or folder_id in expanded)
+        is_expanded = bool(query) or folder_id in expanded
+        item.setExpanded(is_expanded)
+        if is_expanded:
+            item.setIcon(0, open_folder)
     return folder_items, template_items
 
 
@@ -562,13 +868,14 @@ class Search(QDialog):
     def __init__(self, store):
         super().__init__()
         self.store = store
-        self.copy_notice = TransientNotice("Скопировано")
+        self.copy_notice = CopyNotice()
         self.setWindowTitle("TaskHelper")
-        self.resize(670, 340)
+        self.resize(*MAIN_WINDOW_SIZE)
         layout = QVBoxLayout(self)
         self.query = QLineEdit(placeholderText="Найти шаблон")
         self.expanded_folders = set()
         self.results = QTreeWidget()
+        self.results.setIconSize(QSize(18, 18))
         self.results.setHeaderHidden(True)
         self.results.setUniformRowHeights(True)
         self.results.setExpandsOnDoubleClick(False)
@@ -580,7 +887,7 @@ class Search(QDialog):
         panes = QSplitter()
         panes.addWidget(self.results)
         panes.addWidget(self.preview)
-        panes.setSizes([200, 470])
+        panes.setSizes([200, 400])
         self.pages = QStackedWidget()
         self.pages.addWidget(panes)
         self.empty_state = QWidget()
@@ -603,6 +910,7 @@ class Search(QDialog):
         self.query.setFixedHeight(header_height)
         header.addWidget(self.query, 1)
         home_button = QPushButton()
+        home_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         home_button.setObjectName("templatesButton")
         home_button.setIcon(home_icon())
         home_button.setIconSize(QSize(20, 20))
@@ -630,7 +938,7 @@ class Search(QDialog):
             shortcut = QShortcut(QKeySequence(key), self.results)
             shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
             shortcut.activated.connect(self.activate_current)
-        self.preview.clicked.connect(self.copy_clicked)
+        self.preview.clicked.connect(self.copy_with_notice)
         QApplication.clipboard().dataChanged.connect(self.track_selection_copy)
         self.show_template(None)
 
@@ -697,8 +1005,7 @@ class Search(QDialog):
             return
         folder_id = item.data(0, FOLDER_ROLE)
         if folder_id is None:
-            row = self.results.visualItemRect(item)
-            self.copy_clicked(self.results.viewport().mapToGlobal(row.center()))
+            self.copy_with_notice()
         elif item.childCount():
             self.toggle_folder(item)
         else:
@@ -710,6 +1017,8 @@ class Search(QDialog):
 
     def folder_expansion_changed(self, item, expanded):
         folder_id = item.data(0, FOLDER_ROLE)
+        if folder_id is not None:
+            item.setIcon(0, tree_folder_icon(expanded))
         if folder_id is not None and not self.query.text().strip():
             if expanded:
                 self.expanded_folders.add(folder_id)
@@ -720,7 +1029,7 @@ class Search(QDialog):
 
     def copy_double_clicked(self, item, _column):
         if item.data(0, TEMPLATE_ROLE) is not None:
-            self.copy_clicked(QCursor.pos())
+            self.copy_with_notice()
 
     def copy(self):
         if self.preview.copy_template():
@@ -745,9 +1054,9 @@ class Search(QDialog):
             if mime is not None and mime.hasFormat(PREVIEW_COPY_FORMAT):
                 self.mark_used()
 
-    def copy_clicked(self, position):
+    def copy_with_notice(self):
         if self.copy():
-            self.copy_notice.show_near(position)
+            self.copy_notice.show_following_cursor()
 
     def open_home(self):
         self.home_requested.emit()
@@ -771,6 +1080,11 @@ class TemplateTree(QTreeWidget):
 
     def __init__(self):
         super().__init__()
+        self.setObjectName("homeTree")
+        self.credit = QLabel("by Immora", self)
+        self.credit.setObjectName("authorCredit")
+        self.credit.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold, italic=True))
+        self.credit.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setHeaderHidden(True)
         self.setUniformRowHeights(True)
         self.setAnimated(True)
@@ -818,6 +1132,14 @@ class TemplateTree(QTreeWidget):
             self.template_moved.emit(source.data(0, TEMPLATE_ROLE), folder_id, anchor, after)
 
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.credit.adjustSize()
+        self.credit.move(self.width() - self.credit.width() - 10,
+                         self.height() - self.credit.height() - 6)
+        self.credit.raise_()
+
+
 class Home(QDialog):
     trash_requested = Signal()
 
@@ -827,13 +1149,14 @@ class Home(QDialog):
         self.edit_template = edit
         self.changed = changed
         self.expanded_folders = set()
-        self.setWindowTitle("TaskHelper · Шаблоны")
-        self.resize(520, 390)
+        self.setWindowTitle("TaskHelper · Главная")
+        self.resize(*MAIN_WINDOW_SIZE)
         layout = QVBoxLayout(self)
         self.query = QLineEdit(placeholderText="Поиск по названию")
         self.query.textChanged.connect(self.refresh)
         layout.addWidget(self.query)
         self.names = TemplateTree()
+        self.names.setIconSize(QSize(18, 18))
         self.names.setAccessibleName("Все шаблоны")
         self.names.itemExpanded.connect(lambda item: self.remember_expansion(item, True))
         self.names.itemCollapsed.connect(lambda item: self.remember_expansion(item, False))
@@ -845,30 +1168,34 @@ class Home(QDialog):
         layout.addWidget(self.names)
         actions = QHBoxLayout()
         plus = (((12, 4), (18, 4)), ((15, 1), (15, 7)))
-        folder = ((2, 6), (7, 6), (9, 8), (18, 8), (18, 17), (2, 17), (2, 6))
         add = icon_button(
             outline_icon(((10, 3), (4, 3), (4, 18), (15, 18), (15, 10)),
                          ((7, 9), (9, 9)), ((7, 12), (12, 12)), ((7, 15), (12, 15)), *plus),
             "Добавить шаблон", lambda: edit(folder_id=self.selected_folder()),
         )
-        self.new_folder = icon_button(outline_icon(folder, *plus), "Добавить папку", self.create_folder)
+        self.new_folder = icon_button(
+            outline_icon(
+                ((2, 17), (2, 5), (7, 5), (9, 7), (11, 7)),
+                ((2, 17), (5, 10), (18, 10), (15, 17), (2, 17)),
+                *plus,
+            ),
+            "Добавить папку", self.create_folder,
+        )
         self.edit_item = icon_button(gear_icon(), r"Редактировать шаблон\папку", self.edit_selected)
         self.delete_item = icon_button(
             outline_icon(((5, 5), (15, 15)), ((15, 5), (5, 15))),
             r"Удалить шаблон\папку", self.delete_selected,
         )
         collapse = icon_button(
-            outline_icon(folder, ((5, 10), (8, 12.5), (5, 15)), ((15, 10), (12, 12.5), (15, 15))),
+            outline_icon(((5, 9), (10, 4), (15, 9)), ((5, 16), (10, 11), (15, 16))),
             "Свернуть всё",
             lambda: self.set_all_folders_expanded(False),
         )
         expand = icon_button(
-            outline_icon(folder, ((8, 10), (5, 12.5), (8, 15)), ((12, 10), (15, 12.5), (12, 15))),
+            outline_icon(((5, 4), (10, 9), (15, 4)), ((5, 11), (10, 16), (15, 11))),
             "Развернуть всё",
             lambda: self.set_all_folders_expanded(True),
         )
-        collapse.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        expand.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         transfer_base = ((3, 12), (3, 17), (17, 17), (17, 12))
         trash = icon_button(
             outline_icon(((4, 5), (16, 5)), ((8, 5), (8, 3), (12, 3), (12, 5)),
@@ -942,10 +1269,35 @@ class Home(QDialog):
             menu.addSeparator()
             menu.addAction("Удалить папку", self.delete_selected)
         else:
+            template_id = item.data(0, TEMPLATE_ROLE)
             menu.addAction("Редактировать шаблон", self.edit_selected)
+            menu.addAction("Изменить наименование", lambda: self.rename_template(template_id))
             menu.addSeparator()
             menu.addAction("Удалить шаблон", self.delete_selected)
         return menu
+
+    def rename_template(self, template_id):
+        template = self.store.info(template_id)
+        if template is None:
+            return
+        name = template.name
+        while True:
+            name, accepted = Prompt.ask_name(
+                self, "Изменить наименование", "Введите новое название шаблона.", name,
+                confirm_label="Подтвердить название",
+            )
+            if not accepted or name.strip() == template.name:
+                return
+            try:
+                self.store.rename_template(template_id, name)
+            except ValueError as error:
+                Prompt.inform(self, "Название шаблона", str(error))
+                continue
+            except SQLiteError as error:
+                Prompt.inform(self, "Ошибка переименования", str(error))
+                return
+            self.changed()
+            return
 
     def rename_folder(self, folder_id, name):
         while True:
@@ -975,6 +1327,8 @@ class Home(QDialog):
 
     def remember_expansion(self, item, expanded):
         folder_id = item.data(0, FOLDER_ROLE)
+        if folder_id is not None:
+            item.setIcon(0, tree_folder_icon(expanded))
         if folder_id is not None and not self.query.text().strip():
             if expanded:
                 self.expanded_folders.add(folder_id)
@@ -983,11 +1337,13 @@ class Home(QDialog):
 
     def set_all_folders_expanded(self, expanded):
         self.expanded_folders = {folder_id for folder_id, _ in self.store.folders()} if expanded else set()
+        icon = tree_folder_icon(expanded)
         with QSignalBlocker(self.names):
             for index in range(self.names.topLevelItemCount()):
                 item = self.names.topLevelItem(index)
                 if item.data(0, FOLDER_ROLE) is not None:
                     item.setExpanded(expanded)
+                    item.setIcon(0, icon)
         self.update_actions(self.names.currentItem())
 
     def selected_folder(self):
@@ -1227,8 +1583,8 @@ class AppWindows(QObject):
         self.backup_error = ""
         self.backup_timer = QTimer(self, singleShot=True, interval=BACKUP_DELAY_MS)
         self.backup_timer.timeout.connect(self.save_scheduled_backup)
-        self.set_taskbar_window(self.search, maximize=True)
-        self.set_taskbar_window(self.home, maximize=True)
+        self.set_taskbar_window(self.search)
+        self.set_taskbar_window(self.home)
         self.set_taskbar_window(self.trash)
         self.search.home_requested.connect(self.show_home)
         self.search.add_requested.connect(lambda folder_id: self.edit(folder_id=folder_id))
@@ -1236,14 +1592,8 @@ class AppWindows(QObject):
         self.trash.rejected.connect(self.close_trash)
 
     @staticmethod
-    def set_taskbar_window(window, maximize=False):
-        flags = (
-            Qt.WindowType.Window | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowSystemMenuHint
-            | Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowCloseButtonHint
-        )
-        if maximize:
-            flags |= Qt.WindowType.WindowMaximizeButtonHint
-        window.setWindowFlags(flags)
+    def set_taskbar_window(window):
+        window.setWindowFlags(Qt.WindowType.Window | WINDOW_CONTROLS)
 
     def eventFilter(self, watched, event):
         if (
@@ -1522,6 +1872,8 @@ def main():
     app.setApplicationName("TaskHelper")
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
+    caption_style = CaptionStyle(app)
+    app.installEventFilter(caption_style)
     apply_theme(app, False)
     translator = QTranslator(app)
     if translator.load("qtbase_ru", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
@@ -1581,7 +1933,7 @@ def main():
         lambda reason: windows.show_search() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
     )
     tray.show()
-    startup_notice = TransientNotice("TaskHelper запущен", duration=2400)
+    startup_notice = TransientNotice("TaskHelper запущен", duration=2400, style_name="startupNotice")
     QTimer.singleShot(0, startup_notice.show_bottom_right)
 
     hotkey = GlobalHotkey(windows.show_search)

@@ -198,6 +198,17 @@ class TemplateStore:
             self.db.execute("UPDATE contents SET html = ? WHERE id = ?", (html, previous))
             return previous
 
+    def rename_template(self, template_id, name):
+        name = name.strip()
+        if not name:
+            raise ValueError("Введите название шаблона")
+        with self.db:
+            template = self.info(template_id)
+            if template is None:
+                raise ValueError("Шаблон уже недоступен")
+            name = self._unique_name(name, template.folder_id, template_id)
+            self._place(template_id, name, template.folder_id)
+
     def _unique_name(self, name, folder_id, template_id=None, same_content=None):
         candidate = name
         base = re.sub(r" \([2-9][0-9]*\)$| \(1[0-9]+\)$", "", name)
@@ -402,22 +413,31 @@ class TemplateStore:
             stage = Path(temporary)
             snapshot = stage / BACKUP_FILENAME
             self.export_json(snapshot, backup=True)
-            if current.is_file():
-                if filecmp.cmp(current, snapshot, shallow=False):
-                    return
-                previous = directory / BACKUP_PREVIOUS
-                if previous.is_file():
-                    self._rotate_backup(previous, stage / BACKUP_OLDER, directory / BACKUP_OLDER)
-                self._rotate_backup(current, stage / BACKUP_PREVIOUS, previous)
+            if not current.is_file():
+                snapshot.replace(current)
+                return
+            if filecmp.cmp(current, snapshot, shallow=False):
+                return
+
+            previous = directory / BACKUP_PREVIOUS
+            staged_previous = stage / BACKUP_PREVIOUS
+            staged_older = stage / BACKUP_OLDER
+            self._stage_backup(current, staged_previous)
+            if previous.is_file():
+                self._stage_backup(previous, staged_older)
+
+            # Keep published history intact until the new snapshot is in place.
             snapshot.replace(current)
+            if staged_older.is_file():
+                staged_older.replace(directory / BACKUP_OLDER)
+            staged_previous.replace(previous)
 
     @staticmethod
-    def _rotate_backup(source, staged, target):
+    def _stage_backup(source, staged):
         with source.open("rb") as old, staged.open("wb") as copy:
             shutil.copyfileobj(old, copy)
             copy.flush()
             os.fsync(copy.fileno())
-        staged.replace(target)
 
     def export_json(self, path, backup=False):
         if path.resolve() == Path(self.db.execute("PRAGMA database_list").fetchone()[2]).resolve():
