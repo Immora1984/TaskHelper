@@ -697,7 +697,8 @@ class Search(QDialog):
             return
         folder_id = item.data(0, FOLDER_ROLE)
         if folder_id is None:
-            self.copy()
+            row = self.results.visualItemRect(item)
+            self.copy_clicked(self.results.viewport().mapToGlobal(row.center()))
         elif item.childCount():
             self.toggle_folder(item)
         else:
