@@ -14,8 +14,8 @@ from threading import Event, Thread
 from tkinter import ttk
 
 from updater import (
-    DOWNLOAD_TIMEOUT, FAILED_START, READY_ENV, STARTUP_PROTOCOL,
-    install_release, installed_apps, latest_release, prune_versions, version_key,
+    DOWNLOAD_TIMEOUT, FAILED_START, LAUNCHER_SUPPORT_ENV, READY_ENV, STARTUP_PROTOCOL,
+    auto_update_enabled, install_release, installed_apps, latest_release, prune_versions, version_key,
 )
 
 
@@ -56,6 +56,7 @@ def already_running(kernel, lock_path):
 def start_app(command, ready_file=None):
     kernel_api().SetDllDirectoryW(None)
     environment = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    environment[LAUNCHER_SUPPORT_ENV] = "1"
     environment.pop(READY_ENV, None)
     if ready_file is not None:
         environment[READY_ENV] = str(ready_file)
@@ -224,7 +225,7 @@ def main():
             apps.insert(0, (source_version, (Path(sys.executable), base / "taskhelper.pyw")))
             apps.sort(key=lambda item: version_key(item[0]), reverse=True)
         commands = [command for _, command in apps]
-        if not apps or already_running(kernel, data / "TaskHelper.lock"):
+        if not apps or already_running(kernel, data / "TaskHelper.lock") or not auto_update_enabled(data / "settings.ini"):
             return 0 if start_available(commands, cache) else 1
         update = find_update(apps[0][0], data)
         if update is not None and (cache / update.version / FAILED_START).exists():

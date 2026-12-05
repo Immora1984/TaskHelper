@@ -1,4 +1,5 @@
 import ctypes
+import filecmp
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
@@ -21,6 +23,10 @@ EXECUTABLE_NAME = "TaskHelperApp.exe"
 FAILED_START = ".failed-start"
 STARTUP_PROTOCOL = "startup-ready-v1"
 READY_ENV = "TASKHELPER_STARTUP_READY"
+AUTO_UPDATE_KEY = "autoUpdate"
+LAUNCHER_SUPPORT_ENV = "TASKHELPER_LAUNCHER_AUTO_UPDATE"
+LAUNCHER_FILENAME = "TaskHelper.exe"
+LAUNCHER_PAYLOAD = "TaskHelperLauncher.exe"
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA256_PATTERN = re.compile(r"sha256:([a-f0-9]{64})")
 MAX_DOWNLOAD_BYTES = 192 * 1024**2
@@ -30,6 +36,63 @@ DOWNLOAD_TIMEOUT = 180
 
 class UpdateError(ValueError):
     pass
+
+
+def auto_update_enabled(settings_path):
+    settings = ConfigParser(interpolation=None)
+    try:
+        settings.read(settings_path, encoding="utf-8-sig")
+        return settings.getboolean("General", AUTO_UPDATE_KEY, fallback=True)
+    except (OSError, UnicodeError, ConfigError, ValueError):
+        return True
+
+
+def legacy_launcher(data, app_folder):
+    if os.environ.get(LAUNCHER_SUPPORT_ENV) or app_folder.parent != data / "versions":
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.QueryFullProcessImageNameW.argtypes = (
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong),
+    )
+    kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+    handle = kernel.OpenProcess(0x1000, False, os.getppid())
+    if not handle:
+        return None
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.c_ulong(len(buffer))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(length)):
+            return None
+        path = Path(buffer.value)
+        if path.name.casefold() == LAUNCHER_FILENAME.casefold() and read_version(path.parent / "app"):
+            return path
+        return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def replace_legacy_launcher(target, payload, timeout=20):
+    if filecmp.cmp(target, payload, shallow=False):
+        return
+    backup = target.with_name("TaskHelper.previous.exe")
+    with TemporaryDirectory(prefix=".taskhelper-launcher-", dir=target.parent) as directory:
+        stage = Path(directory)
+        new = stage / LAUNCHER_FILENAME
+        previous = stage / backup.name
+        shutil.copyfile(payload, new)
+        shutil.copyfile(target, previous)
+        previous.replace(backup)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                new.replace(target)
+                return
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.2)
 
 
 @dataclass(frozen=True)

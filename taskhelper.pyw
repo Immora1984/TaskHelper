@@ -8,6 +8,7 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
+from threading import Thread
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter, QEvent, QItemSelectionModel, QLibraryInfo, QLockFile,
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
 from storage import BACKUP_FILENAME, TemplateStore
 from rich_clipboard import clipboard_data, image_as_png
 from onboarding import FirstRun, Tutorial
-from updater import READY_ENV, REPOSITORY
+from updater import AUTO_UPDATE_KEY, LAUNCHER_PAYLOAD, READY_ENV, REPOSITORY, legacy_launcher, replace_legacy_launcher
 
 
 ROOT = Path(__file__).resolve().parent
@@ -204,6 +205,25 @@ def add_theme_action(menu, app, settings, windows):
 
     action.triggered.connect(lambda: update(not settings.value("darkTheme", False, type=bool)))
     windows.theme_requested.connect(update)
+    return action
+
+
+def add_auto_update_action(menu, settings):
+    action = menu.addAction("Автообновление")
+    checkmark = outline_icon(((4, 10), (8, 14), (16, 6)))
+    action.setIconVisibleInMenu(True)
+
+    def show_checkmark(enabled):
+        action.setIcon(checkmark if enabled else QIcon())
+
+    def toggle():
+        enabled = not settings.value(AUTO_UPDATE_KEY, True, type=bool)
+        settings.setValue(AUTO_UPDATE_KEY, enabled)
+        settings.sync()
+        show_checkmark(enabled)
+
+    show_checkmark(settings.value(AUTO_UPDATE_KEY, True, type=bool))
+    action.triggered.connect(toggle)
     return action
 
 
@@ -1829,6 +1849,7 @@ class Trash(QDialog):
 
 class AppWindows(QObject):
     theme_requested = Signal(bool)
+    launcher_update_failed = Signal()
 
     def __init__(self, store, settings):
         super().__init__()
@@ -2237,6 +2258,7 @@ def main():
     menu.addAction("Главная", windows.show_home)
     menu.addAction("Обучение", windows.show_training)
     add_theme_action(menu, app, settings, windows)
+    add_auto_update_action(menu, settings)
     menu.addAction("Резервная копия", windows.show_backup_settings)
     menu.addSeparator()
     menu.addAction("Выход", windows.quit)
@@ -2245,6 +2267,22 @@ def main():
         lambda reason: windows.show_search() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
     )
     tray.show()
+    if getattr(sys, "frozen", False):
+        app_folder = Path(sys.executable).parent
+        payload = app_folder / LAUNCHER_PAYLOAD
+        target = legacy_launcher(data, app_folder) if payload.is_file() else None
+        if target is not None:
+            windows.launcher_update_failed.connect(lambda: tray.showMessage(
+                "TaskHelper", "Не удалось обновить загрузчик. Проверьте права на запись в папку программы.",
+            ))
+
+            def update_launcher():
+                try:
+                    replace_legacy_launcher(target, payload)
+                except OSError:
+                    windows.launcher_update_failed.emit()
+
+            Thread(target=update_launcher, daemon=True).start()
     startup_notice = TransientNotice("TaskHelper запущен", duration=2400, style_name="startupNotice")
     QTimer.singleShot(0, startup_notice.show_bottom_right)
 

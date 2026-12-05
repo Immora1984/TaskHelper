@@ -27,6 +27,7 @@ try {
 
     & $Python -m PyInstaller @common --onefile --name TaskHelper (Join-Path $PSScriptRoot "launcher.pyw")
     if ($LASTEXITCODE -ne 0) { throw "TaskHelper launcher build failed." }
+    Copy-Item -LiteralPath (Join-Path $assembly "TaskHelper.exe") -Destination (Join-Path $assembly "app\TaskHelperLauncher.exe")
 
     New-Item -ItemType Directory -Force -Path "dist" | Out-Null
     Compress-Archive -LiteralPath $assembly -DestinationPath "dist\TaskHelper-Windows-x64.zip" -Force
