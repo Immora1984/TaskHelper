@@ -17,9 +17,10 @@ try {
 
     $assembly = Join-Path $PSScriptRoot "build\release\TaskHelper"
     $icon = Join-Path $PSScriptRoot "taskhelper.ico"
+    $tutorialImages = Join-Path $PSScriptRoot "assets\tutorial"
     $common = @("--noconfirm", "--clean", "--windowed", "--workpath", "build\pyinstaller",
         "--specpath", "build", "--distpath", $assembly, "--icon", $icon)
-    & $Python -m PyInstaller @common --onedir --name app --add-data "$icon;." --add-data "$translation;PySide6/translations" (Join-Path $PSScriptRoot "taskhelper.pyw")
+    & $Python -m PyInstaller @common --onedir --name app --add-data "$icon;." --add-data "$translation;PySide6/translations" --add-data "$tutorialImages;assets/tutorial" (Join-Path $PSScriptRoot "taskhelper.pyw")
     if ($LASTEXITCODE -ne 0) { throw "TaskHelper build failed." }
     Rename-Item -LiteralPath (Join-Path $assembly "app\app.exe") -NewName "TaskHelperApp.exe"
     Set-Content -LiteralPath (Join-Path $assembly "app\version.txt") -Value $Version -Encoding ascii

@@ -941,11 +941,50 @@ class CopyNotice(TransientNotice):
 
 
 def raise_window(window):
+    geometry = getattr(window, "restore_geometry", None)
+    if geometry is not None:
+        geometry.prepare_reopen()
     if window.isMinimized():
         window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
     window.show()
     window.raise_()
     window.activateWindow()
+
+
+class WindowRestoreGeometry(QObject):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.normal_bounds = None
+        self.restore_timer = QTimer(self, singleShot=True)
+        self.restore_timer.timeout.connect(self.restore_bounds)
+        window.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.window.isMaximized() and self.normal_bounds is None:
+                bounds = self.window.normalGeometry()
+                if bounds.isValid():
+                    self.normal_bounds = bounds
+            elif self.normal_bounds is not None and not self.window.isMaximized() and not self.window.isMinimized():
+                self.restore_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def restore_bounds(self):
+        if not self.window.isMaximized() and not self.window.isMinimized() and self.normal_bounds is not None:
+            self.window.setGeometry(self.normal_bounds)
+            self.normal_bounds = None
+
+    def prepare_reopen(self):
+        window = self.window
+        if window.isVisible() or not window.isMaximized() or self.normal_bounds is None:
+            return
+        # Reapply the normal rectangle before Windows recreates the maximized placement.
+        state = window.windowState() & ~Qt.WindowState.WindowMinimized
+        window.setWindowState(state & ~Qt.WindowState.WindowMaximized)
+        window.setGeometry(self.normal_bounds)
+        window.setWindowState(state)
+        self.restore_timer.stop()
 
 
 def tree_folder_icon(expanded):
@@ -1876,6 +1915,7 @@ class AppWindows(QObject):
     @staticmethod
     def set_taskbar_window(window):
         window.setWindowFlags(Qt.WindowType.Window | WINDOW_CONTROLS)
+        window.restore_geometry = WindowRestoreGeometry(window)
 
     def handle_zoom(self, watched, event):
         kind = event.type()
