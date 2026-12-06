@@ -4,10 +4,15 @@ import re
 from urllib.parse import quote
 
 from PySide6.QtCore import QBuffer, QIODevice, QMimeData
-from PySide6.QtGui import QFont, QImage, QTextCursor, QTextDocument, QTextDocumentFragment
+from PySide6.QtGui import QFont, QImage, QTextCursor, QTextDocument, QTextDocumentFragment, QTextListFormat
 
 
 PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+BULLET_MARKERS = {
+    QTextListFormat.Style.ListDisc: "•",
+    QTextListFormat.Style.ListCircle: "◦",
+    QTextListFormat.Style.ListSquare: "▪",
+}
 
 
 def image_as_png(image):
@@ -50,14 +55,22 @@ def escape_rtf(text):
     return "".join(parts)
 
 
-def selection_rtf(cursor):
-    document = QTextDocument()
-    QTextCursor(document).insertFragment(QTextDocumentFragment(cursor))
-    parts = [r"{\rtf1\ansi\uc1{\colortbl;\red0\green0\blue255;} "]
+def selection_rtf(document):
+    font = document.defaultFont()
+    family = escape_rtf(font.family().replace(";", ""))
+    size = max(1, round(font.pointSizeF() * 2))
+    parts = [
+        r"{\rtf1\ansi\uc1\deff0{\fonttbl{\f0 " + family + r";}}"
+        r"{\colortbl;\red0\green0\blue255;}\f0\fs" + str(size) + " ",
+    ]
     first_block = block = document.begin()
     while block.isValid():
         if block != first_block:
             parts.append(r"\par ")
+        text_list = block.textList()
+        if text_list is not None:
+            marker = BULLET_MARKERS.get(text_list.format().style(), text_list.itemText(block))
+            parts.append(escape_rtf(marker) + r"\tab ")
         fragments = block.begin()
         while not fragments.atEnd():
             fragment = fragments.fragment()
@@ -77,8 +90,12 @@ def selection_rtf(cursor):
                 body = escape_rtf(fragment.text())
                 if fmt.fontWeight() >= QFont.Weight.Bold:
                     body = r"{\b " + body + "}"
+                if fmt.fontItalic():
+                    body = r"{\i " + body + "}"
                 if fmt.fontUnderline():
                     body = r"{\ul " + body + "}"
+                if fmt.fontPointSize() > 0:
+                    body = "{\\fs" + str(round(fmt.fontPointSize() * 2)) + " " + body + "}"
                 if fmt.isAnchor() and fmt.anchorHref():
                     href = escape_rtf(quote(fmt.anchorHref(), safe=":/?#[]@!$&'()*+,;=%"))
                     body = '{\\field{\\*\\fldinst HYPERLINK "' + href + '"}{\\fldrslt\\cf1 ' + body + "}}"
@@ -90,9 +107,11 @@ def selection_rtf(cursor):
 
 
 def clipboard_data(cursor):
-    fragment = QTextDocumentFragment(cursor)
+    document = QTextDocument()
+    document.setDefaultFont(cursor.document().defaultFont())
+    QTextCursor(document).insertFragment(QTextDocumentFragment(cursor))
     mime = QMimeData()
-    mime.setText(fragment.toPlainText())
-    mime.setHtml(fragment.toHtml())
-    mime.setData('application/x-qt-windows-mime;value="Rich Text Format"', selection_rtf(cursor))
+    mime.setText(document.toPlainText())
+    mime.setHtml(document.toHtml())
+    mime.setData('application/x-qt-windows-mime;value="Rich Text Format"', selection_rtf(document))
     return mime

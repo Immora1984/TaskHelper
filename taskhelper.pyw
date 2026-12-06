@@ -17,7 +17,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor, QCursor, QDesktopServices, QDrag, QFont, QIcon, QIconEngine, QImage, QKeySequence,
     QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion, QShortcut, QTextCharFormat, QTextCursor, QTextDocument,
-    QTextFormat, QTextImageFormat,
+    QTextFormat, QTextImageFormat, QTextLayout, QTextListFormat,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -36,7 +36,11 @@ from updater import AUTO_UPDATE_KEY, LAUNCHER_PAYLOAD, READY_ENV, REPOSITORY, le
 ROOT = Path(__file__).resolve().parent
 HOTKEY_ID = 1
 PREVIEW_COPY_FORMAT = "application/x-taskhelper-preview-selection"
+TEMPLATE_FONT_FAMILY = "Times New Roman"
+TEMPLATE_FONT_SIZE = 12
+TEMPLATE_LINK_COLOR = "#1744ac"
 BACKUP_DELAY_MS = 3000
+BACKUP_RISK_MESSAGE = "Без актуальной резервной копии при сбое или потере данных на диске можно потерять все шаблоны и папки."
 MAIN_WINDOW_SIZE = (640, 400)
 HOME_TOOL_BUTTON_SIZE = 28
 HOME_TOOL_GROUP_PADDING = 3
@@ -101,6 +105,7 @@ QLabel#startupNotice {
     font-weight: bold; padding: 7px 12px;
 }
 QWidget[toolGroup="true"] { background: #eaf0f5; border: 1px solid #cfd9e4; border-radius: 10px; }
+QFrame[formatSeparator="true"] { background: #bccbd8; border: 0; }
 QWidget#trashActions QPushButton { background: transparent; }
 QMenu { background: #f1f4f7; color: #203142; border: 1px solid #cfd9e4; }
 QMenu::item:selected { background: #d3e2ef; color: #203142; }
@@ -133,6 +138,7 @@ QPushButton#authorCredit { color: #a7b3c2; }
 QLabel#transientNotice { background: #272727; color: #eeeeee; border-color: #454545; }
 QLabel#startupNotice { background: #272727; color: #eeeeee; border-color: #454545; }
 QWidget[toolGroup="true"] { background: #1d1d1d; border-color: #454545; }
+QFrame[formatSeparator="true"] { background: #515151; }
 QMenu { background: #1d1d1d; color: #eeeeee; border: 1px solid #454545; }
 QMenu::item:selected { background: #454545; color: white; }
 QMenu::separator { height: 1px; background: #454545; margin: 4px 8px; }
@@ -240,6 +246,20 @@ def add_auto_update_action(menu, settings):
     return action
 
 
+def add_backup_action(menu, settings, show_settings):
+    action = menu.addAction("Резервная копия", show_settings)
+    checkmark = outline_icon(((4, 10), (8, 14), (16, 6)))
+    action.setIconVisibleInMenu(True)
+
+    def update_checkmark():
+        enabled = bool(settings.value("backupDirectory", "", type=str))
+        action.setIcon(checkmark if enabled else QIcon())
+
+    menu.aboutToShow.connect(update_checkmark)
+    update_checkmark()
+    return action
+
+
 class Prompt(QDialog):
     def __init__(self, parent, title, text):
         super().__init__(parent, Qt.WindowType.Dialog | WINDOW_CONTROLS)
@@ -322,18 +342,25 @@ class Prompt(QDialog):
 
 
 class LineIconEngine(QIconEngine):
-    def __init__(self, outline, color):
+    def __init__(self, outline, color, *, checked_button=False, stroke_width=1.65):
         super().__init__()
         self.outline = outline
         self.color = color
+        self.checked_button = checked_button
+        self.stroke_width = stroke_width
 
     def clone(self):
-        return LineIconEngine(self.outline, self.color)
+        return LineIconEngine(
+            self.outline, self.color, checked_button=self.checked_button, stroke_width=self.stroke_width,
+        )
 
     def paint(self, painter, rect, mode, state):
         color = self.color
         if color is None:
-            if QApplication.instance().property("darkTheme"):
+            dark = QApplication.instance().property("darkTheme")
+            if self.checked_button and state == QIcon.State.On and mode != QIcon.Mode.Disabled:
+                color = "#191919" if dark else "#ffffff"
+            elif dark:
                 color = "#858585" if mode == QIcon.Mode.Disabled else "#eeeeee"
             else:
                 color = "#647284" if mode == QIcon.Mode.Disabled else "#456481"
@@ -342,7 +369,7 @@ class LineIconEngine(QIconEngine):
         painter.translate(rect.x() + (rect.width() - size) / 2, rect.y() + (rect.height() - size) / 2)
         painter.scale(size / 20, size / 20)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(color), 1.65)
+        pen = QPen(QColor(color), self.stroke_width)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -357,17 +384,17 @@ class LineIconEngine(QIconEngine):
         return pixmap
 
 
-def line_icon(outline, color=None):
-    return QIcon(LineIconEngine(outline, color))
+def line_icon(outline, color=None, *, checked_button=False, stroke_width=1.65):
+    return QIcon(LineIconEngine(outline, color, checked_button=checked_button, stroke_width=stroke_width))
 
 
-def outline_icon(*strokes, color=None):
+def outline_icon(*strokes, color=None, checked_button=False, stroke_width=1.65):
     outline = QPainterPath()
     for (x, y), *points in strokes:
         outline.moveTo(x, y)
         for x, y in points:
             outline.lineTo(x, y)
-    return line_icon(outline, color)
+    return line_icon(outline, color, checked_button=checked_button, stroke_width=stroke_width)
 
 
 def home_icon():
@@ -427,6 +454,7 @@ def add_search_clear_button(query, right_margin=HOME_TOOL_GROUP_PADDING):
         outline_icon(((5, 5), (15, 15)), ((15, 5), (5, 15))),
         "Очистить поиск", clear,
     )
+    button.setCursor(Qt.CursorShape.ArrowCursor)
     button.setFixedSize(HOME_TOOL_BUTTON_SIZE, HOME_TOOL_BUTTON_SIZE)
     button.setIconSize(QSize(18, 18))
     button.setEnabled(bool(query.text()))
@@ -474,12 +502,15 @@ class RichText(QTextEdit):
 
     def __init__(self, **properties):
         super().__init__(**properties)
+        font = QFont(TEMPLATE_FONT_FAMILY, TEMPLATE_FONT_SIZE)
+        self.setFont(font)
+        self.document().setDefaultFont(font)
         palette = self.palette()
         for role, color in (
             (QPalette.ColorRole.Base, "#ffffff"),
             (QPalette.ColorRole.Text, "#17213a"),
             (QPalette.ColorRole.PlaceholderText, "#5c687e"),
-            (QPalette.ColorRole.Link, "#1744ac"),
+            (QPalette.ColorRole.Link, TEMPLATE_LINK_COLOR),
             (QPalette.ColorRole.LinkVisited, "#6538a2"),
             (QPalette.ColorRole.Highlight, "#c2d3e5"),
             (QPalette.ColorRole.HighlightedText, "#17213a"),
@@ -487,6 +518,42 @@ class RichText(QTextEdit):
             palette.setColor(role, QColor(color))
         self.setPalette(palette)
         self.press_position = None
+
+    def setHtml(self, html):
+        super().setHtml(html)
+        self.normalize_document_style(self.document())
+
+    @classmethod
+    def normalize_document_style(cls, document):
+        cursor = QTextCursor(document)
+        link_color = QColor(TEMPLATE_LINK_COLOR)
+        cursor.beginEditBlock()
+        cls.normalize_block_style(document, 0, document.characterCount() - 1)
+        for left, right, fmt in list(cls.text_fragments(document, 0, document.characterCount() - 1)):
+            link = fmt.isAnchor() and bool(fmt.anchorHref())
+            if fmt.fontFamilies() == [TEMPLATE_FONT_FAMILY] and (not link or fmt.foreground().color() == link_color):
+                continue
+            fmt.setFontFamilies([TEMPLATE_FONT_FAMILY])
+            if link:
+                fmt.setForeground(link_color)
+            cursor.setPosition(left)
+            cursor.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
+            cursor.setCharFormat(fmt)
+        cursor.endEditBlock()
+
+    @staticmethod
+    def normalize_block_style(document, start, end, *, strip_color=False):
+        block = document.findBlock(start)
+        foreground = QTextFormat.Property.ForegroundBrush
+        while block.isValid() and block.position() <= end:
+            cursor = QTextCursor(block)
+            fmt = cursor.blockCharFormat()
+            if fmt.fontFamilies() != [TEMPLATE_FONT_FAMILY] or (strip_color and fmt.hasProperty(foreground)):
+                fmt.setFontFamilies([TEMPLATE_FONT_FAMILY])
+                if strip_color:
+                    fmt.clearProperty(foreground)
+                cursor.setBlockCharFormat(fmt)
+            block = block.next()
 
     def insert_image(self, image):
         png = image_as_png(image)
@@ -510,13 +577,42 @@ class RichText(QTextEdit):
             if isinstance(image, QImage) and self.insert_image(image):
                 return
         cursor = self.textCursor()
-        first = self.document().findBlock(cursor.selectionStart())
+        start = cursor.selectionStart()
         cursor.beginEditBlock()
         try:
             super().insertFromMimeData(source)
-            self.linkify(first, self.textCursor().block())
+            end = self.textCursor().position()
+            if end > start:
+                self.normalize_block_style(self.document(), start, end, strip_color=True)
+            foreground = QTextFormat.Property.ForegroundBrush
+            link_color = self.palette().color(QPalette.ColorRole.Link)
+            for left, right, fmt in list(self.text_fragments(self.document(), start, end)):
+                fmt.setFontFamilies([TEMPLATE_FONT_FAMILY])
+                if fmt.isAnchor() and fmt.anchorHref():
+                    fmt.setForeground(link_color)
+                elif fmt.hasProperty(foreground):
+                    fmt.clearProperty(foreground)
+                cursor.setPosition(left)
+                cursor.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
+                cursor.setCharFormat(fmt)
+            self.linkify(self.document().findBlock(start), self.textCursor().block())
         finally:
             cursor.endEditBlock()
+
+    @staticmethod
+    def text_fragments(document, start, end):
+        block = document.findBlock(start)
+        while block.isValid() and block.position() < end:
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                left = max(start, fragment.position())
+                right = min(end, fragment.position() + fragment.length())
+                fmt = fragment.charFormat()
+                if left < right and not fmt.isImageFormat():
+                    yield left, right, fmt
+                iterator += 1
+            block = block.next()
 
     def keyPressEvent(self, event):
         if self.isReadOnly() or not (event.text().isspace() and event.key() != Qt.Key.Key_Tab):
@@ -609,6 +705,48 @@ class RichText(QTextEdit):
     def clipboard_mime(self, cursor):
         return clipboard_data(cursor)
 
+    def contextMenuEvent(self, event):
+        image = None if self.isReadOnly() else self.image_at(event.pos())
+        if image is None:
+            super().contextMenuEvent(event)
+            return
+        menu = QMenu()
+        menu.addAction("Удалить", image.removeSelectedText)
+        menu.exec(event.globalPos())
+        menu.deleteLater()
+
+    def image_at(self, point):
+        document = self.document()
+        position = self.cursorForPosition(point).position()
+        for start in (position, position - 1):
+            if start < 0 or document.characterAt(start) != "\ufffc":
+                continue
+            cursor = QTextCursor(document)
+            cursor.setPosition(start)
+            caret = self.cursorRect(cursor)
+            block = cursor.block()
+            offset = start - block.position()
+            line = block.layout().lineForTextPosition(offset)
+            if not line.isValid():
+                continue
+            left = line.cursorToX(offset)[0]
+            right = line.cursorToX(offset + 1)[0]
+            cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor)
+            fmt = cursor.charFormat()
+            if not fmt.isImageFormat():
+                continue
+            fmt = fmt.toImageFormat()
+            height = fmt.height()
+            if not height:
+                resource = document.resource(QTextDocument.ResourceType.ImageResource, QUrl(fmt.name()))
+                if isinstance(resource, (QImage, QPixmap)) and not resource.isNull():
+                    height = resource.height() * (fmt.width() or resource.width()) / resource.width()
+            bounds = QRectF(caret.x() + min(0, right - left), caret.bottom() + 1 - (height or caret.height()),
+                            abs(right - left), height or caret.height())
+            if bounds.contains(point.toPointF()):
+                return cursor
+        return None
+
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -657,6 +795,7 @@ class TemplatePreview(RichText):
     def release_template(self):
         self.original_html = ""
         document = QTextDocument(self)
+        document.setDefaultFont(self.font())
         document.setUndoRedoEnabled(False)
         self.setDocument(document)
 
@@ -733,6 +872,7 @@ class TemplatePreview(RichText):
         original = QTextDocument()
         original.setDefaultFont(self.font())
         original.setHtml(self.original_html)
+        self.normalize_document_style(original)
         cursor = QTextCursor(original)
         cursor.setPosition(selection.anchor())
         cursor.setPosition(selection.position(), QTextCursor.MoveMode.KeepAnchor)
@@ -762,28 +902,44 @@ class FolderPicker(QComboBox):
         self.popup_list.viewport().installEventFilter(self)
 
     def showPopup(self):
-        if not self.count() or self.popup_list.isVisible():
+        current = self.currentIndex()
+        alternatives = self.count() - int(current >= 0)
+        if not alternatives or self.popup_list.isVisible():
             return
         popup = self.popup_list
+        for row in range(self.count()):
+            popup.setRowHidden(row, row == current)
+        first_row = 1 if current == 0 else 0
         dark = QApplication.instance().property("darkTheme")
         border_color = "#747474" if dark else "#cfd9e4"
-        popup.setStyleSheet(f"QListView {{ border: 1px solid {border_color}; }}")
+        radius = 9
+        popup_style = (
+            f"QListView {{ border: 1px solid {border_color}; "
+            f"border-bottom-left-radius: {radius}px; border-bottom-right-radius: {radius}px; }}"
+        )
+        popup.setStyleSheet(popup_style)
         popup.ensurePolished()
         field = QRect(self.mapToGlobal(QPoint()), self.size())
         screen = self.screen().availableGeometry()
-        row_height = max(1, popup.sizeHintForRow(0))
+        row_height = max(1, popup.sizeHintForRow(first_row))
         border = 2 * popup.frameWidth()
-        ideal_height = min(self.count(), self.maxVisibleItems()) * row_height + border
+        ideal_height = min(alternatives, self.maxVisibleItems()) * row_height + border
         below = screen.bottom() - field.bottom() + 2
         above = field.top() - screen.top() + 2
         opens_below = ideal_height <= below or below >= above
         available = below if opens_below else above
-        rows = max(1, min(self.count(), self.maxVisibleItems(), (available - border) // row_height))
+        rows = max(1, min(alternatives, self.maxVisibleItems(), (available - border) // row_height))
         height = rows * row_height + border
         self.set_popup_edge("below" if opens_below else "above")
+        if not opens_below:
+            popup.setStyleSheet(popup_style.replace("border-bottom-", "border-top-"))
         top = field.bottom() - 1 if opens_below else field.top() - height + 2
         popup.setGeometry(field.left(), top, field.width(), height)
-        popup.setCurrentIndex(self.model().index(self.currentIndex(), 0))
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(popup.rect()), radius, radius)
+        square_edge = QRect(0, 0 if opens_below else height - radius, field.width(), radius)
+        popup.setMask(QRegion(shape.toFillPolygon().toPolygon()).united(QRegion(square_edge)))
+        popup.setCurrentIndex(self.model().index(first_row, 0))
         popup.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
         popup.show()
         popup.scrollTo(popup.currentIndex())
@@ -802,7 +958,7 @@ class FolderPicker(QComboBox):
         super().mousePressEvent(event)
 
     def choose_folder(self, index):
-        if self.popup_list.isVisible() and index.isValid():
+        if self.popup_list.isVisible() and index.isValid() and not self.popup_list.isRowHidden(index.row()):
             self.setCurrentIndex(index.row())
             self.hidePopup()
             self.setFocus()
@@ -906,6 +1062,7 @@ class Editor(QDialog):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
         self.folder = FolderPicker()
+        self.folder.setMaxVisibleItems(4)
         self.folder.setAccessibleName("Папка")
         self.folder.addItem("Без папки", None)
         for item_id, folder_name in store.folders():
@@ -924,19 +1081,124 @@ class Editor(QDialog):
         self.text = RichText()
         self.text.setPlaceholderText("Введите текст шаблона")
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        toolbar.setSpacing(0)
+        character_tools, list_tools, link_tools, history_tools = (QHBoxLayout() for _ in range(4))
+        for index, group in enumerate((character_tools, list_tools, link_tools, history_tools)):
+            if index:
+                separator = QFrame()
+                separator.setProperty("formatSeparator", True)
+                separator.setFixedSize(1, 22)
+                toolbar.addSpacing(5)
+                toolbar.addWidget(separator, alignment=Qt.AlignmentFlag.AlignVCenter)
+                toolbar.addSpacing(6)
+            group.setSpacing(6)
+            toolbar.addLayout(group)
         self.bold = self.format_button("Ж", "Жирный", "Ctrl+B", self.toggle_bold)
+        self.italic = self.format_button("К", "Курсив", "Ctrl+I", self.toggle_italic)
         self.underline = self.format_button("Ч", "Подчеркнуть", "Ctrl+U", self.toggle_underline)
         bold_font = self.bold.font()
         bold_font.setBold(True)
         self.bold.setFont(bold_font)
+        italic_font = self.italic.font()
+        italic_font.setItalic(True)
+        self.italic.setFont(italic_font)
         underline_font = self.underline.font()
         underline_font.setUnderline(True)
         self.underline.setFont(underline_font)
-        toolbar.addWidget(self.bold)
-        toolbar.addWidget(self.underline)
+        character_tools.addWidget(self.bold)
+        character_tools.addWidget(self.italic)
+        character_tools.addWidget(self.underline)
+        size_glyphs = QPainterPath()
+        size_glyphs.moveTo(2.5, 10)
+        size_glyphs.cubicTo(4, 8.5, 7.5, 8.5, 7.5, 11)
+        size_glyphs.lineTo(7.5, 16)
+        size_glyphs.moveTo(7.5, 12.5)
+        size_glyphs.cubicTo(5, 12, 2, 12.5, 2, 14.5)
+        size_glyphs.cubicTo(2, 16.5, 5.5, 16.5, 7.5, 14.5)
+        size_glyphs.moveTo(10, 16)
+        size_glyphs.lineTo(14, 4)
+        size_glyphs.lineTo(18, 16)
+        size_glyphs.moveTo(11.5, 12)
+        size_glyphs.lineTo(16.5, 12)
+        size_button = QPushButton(line_icon(size_glyphs, stroke_width=1.25), "", autoDefault=False)
+        size_button.setIconSize(QSize(20, 20))
+        size_button.setProperty("iconOnly", True)
+        size_button.setFixedSize(36, 36)
+        size_button.setToolTip("Размер текста")
+        size_button.setAccessibleName("Размер текста")
+        size_menu = QMenu(size_button)
+        self.size_menu = size_menu
+        size_menu.installEventFilter(self)
+        self.size_actions = {}
+        for points in (8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72):
+            action = size_menu.addAction(f"{points} пт")
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked, size=points: self.set_text_size(size))
+            self.size_actions[points] = action
+        size_button.clicked.connect(self.toggle_size_menu)
+        character_tools.addWidget(size_button)
+        list_lines = (((10, 6), (17.5, 6)), ((10, 14), (17.5, 14)))
+        bullet_icon = outline_icon(
+            *list_lines, ((4.65, 6), (5.15, 6)), ((4.65, 14), (5.15, 14)),
+            checked_button=True, stroke_width=1.25,
+        )
+        number_icon = outline_icon(
+            *list_lines,
+            ((2.5, 4.5), (4.2, 3.5), (4.2, 8.5)),
+            ((2.5, 12), (3.4, 11.3), (4.7, 11.3), (5.4, 12.2), (5.1, 13.2), (2.5, 16.3), (5.5, 16.3)),
+            ((7.4, 8.5), (7.5, 8.5)),
+            ((7.4, 16.3), (7.5, 16.3)),
+            checked_button=True,
+            stroke_width=1.25,
+        )
+        self.list_buttons = {}
+        for style, icon, label in (
+            (QTextListFormat.Style.ListDecimal, number_icon, "Нумерованный список"),
+            (QTextListFormat.Style.ListDisc, bullet_icon, "Маркированный список"),
+        ):
+            button = icon_button(icon, label, lambda checked, kind=style: self.toggle_list(kind, checked))
+            button.setCheckable(True)
+            self.list_buttons[style] = button
+            list_tools.addWidget(button)
+        link = icon_button(
+            outline_icon(
+                ((8, 6), (11, 3), (15, 3), (17, 5), (17, 8), (14, 11)),
+                ((6, 9), (3, 12), (3, 15), (5, 17), (9, 17), (12, 14)),
+                ((7, 13), (13, 7)),
+                stroke_width=1.25,
+            ),
+            "Вставить ссылку (Ctrl+K)", self.insert_link,
+        )
+        link.setShortcut(QKeySequence("Ctrl+K"))
+        link_tools.addWidget(link)
+        link_tools.addWidget(icon_button(
+            outline_icon(
+                ((3, 15), (7.5, 4), (11.5, 13)),
+                ((4.8, 11), (10.3, 11)),
+                ((10, 15), (14.5, 10.5), (18, 14), (15, 17), (12, 17), (10, 15)),
+                stroke_width=1.25,
+            ),
+            "Очистить форматирование", self.clear_formatting,
+        ))
+        undo_arrow = outline_icon(
+            ((8, 4), (3, 9), (8, 14)), ((3, 9), (13, 9), (16, 11), (16, 16)), stroke_width=1.25,
+        )
+        redo_arrow = outline_icon(
+            ((12, 4), (17, 9), (12, 14)), ((17, 9), (7, 9), (4, 11), (4, 16)), stroke_width=1.25,
+        )
+        for icon, label, action, available in (
+            (undo_arrow, "Назад (Ctrl+Z)", self.text.undo, self.text.undoAvailable),
+            (redo_arrow, "Вперёд (Ctrl+Y)", self.text.redo, self.text.redoAvailable),
+        ):
+            button = icon_button(icon, label, action)
+            button.setEnabled(False)
+            button.clicked.connect(self.focus_text)
+            available.connect(button.setEnabled)
+            history_tools.addWidget(button)
         toolbar.addStretch()
         self.text.currentCharFormatChanged.connect(self.update_format_actions)
+        self.text.cursorPositionChanged.connect(self.update_list_actions)
+        self.text.selectionChanged.connect(self.update_list_actions)
         layout.addLayout(toolbar)
         self.text_view = EditorTextView(self.text)
         layout.addWidget(self.text_view, 1)
@@ -946,6 +1208,8 @@ class Editor(QDialog):
             self.text.linkify(existing_only=True)
             self.text.setUndoRedoEnabled(True)
         self.text.document().setModified(False)
+        self.update_format_actions(self.text.currentCharFormat())
+        self.update_list_actions()
         self.original_html = self.text.toHtml()
         save_outline = (
             ((3, 3), (14, 3), (17, 6), (17, 17), (3, 17), (3, 3)),
@@ -968,14 +1232,31 @@ class Editor(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         if not event.spontaneous():
-            self.text_view.setFocus()
-            self.text_view.text_item.setFocus()
-            self.text.setFocus()
+            self.focus_text()
+
+    def focus_text(self):
+        self.text_view.setFocus()
+        self.text_view.text_item.setFocus()
+        self.text.setFocus()
 
     def eventFilter(self, watched, event):
+        if watched is self.size_menu and event.type() == QEvent.Type.MouseButtonPress:
+            button = self.size_menu.parentWidget()
+            pointer = button.mapFromGlobal(event.globalPosition().toPoint())
+            if button.rect().contains(pointer):
+                self.size_menu.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+                self.size_menu.hide()
+                return True
         if watched is self.text.viewport() and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
             self.position_save_button()
         return super().eventFilter(watched, event)
+
+    def toggle_size_menu(self):
+        if self.size_menu.isVisible():
+            self.size_menu.hide()
+        else:
+            button = self.size_menu.parentWidget()
+            self.size_menu.popup(button.mapToGlobal(QPoint(0, button.height())))
 
     def position_save_button(self):
         viewport = self.text_view.text_viewport_bounds()
@@ -1002,15 +1283,132 @@ class Editor(QDialog):
 
     def update_format_actions(self, fmt):
         self.bold.setChecked(fmt.fontWeight() >= QFont.Weight.Bold)
+        self.italic.setChecked(fmt.fontItalic())
         self.underline.setChecked(fmt.fontUnderline())
+        points = fmt.fontPointSize() or self.text.document().defaultFont().pointSizeF()
+        for size, action in self.size_actions.items():
+            action.setChecked(size == points)
+
+    def update_list_actions(self):
+        cursor = self.text.textCursor()
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        block = self.text.document().findBlock(start)
+        styles = set()
+        while block.isValid() and block.position() <= max(start, end - 1):
+            current = block.textList()
+            styles.add(current.format().style() if current is not None else None)
+            block = block.next()
+        for kind, button in self.list_buttons.items():
+            button.setChecked(styles == {kind})
 
     def toggle_bold(self, enabled):
         self.text.setFontWeight(QFont.Weight.Bold if enabled else QFont.Weight.Normal)
-        self.text.setFocus()
+        self.focus_text()
 
     def toggle_underline(self, enabled):
         self.text.setFontUnderline(enabled)
-        self.text.setFocus()
+        self.focus_text()
+
+    def toggle_italic(self, enabled):
+        self.text.setFontItalic(enabled)
+        self.focus_text()
+
+    def set_text_size(self, points):
+        self.text.setFontPointSize(points)
+        self.update_format_actions(self.text.currentCharFormat())
+        # Restore the editor after the popup has finished returning focus to its button.
+        QTimer.singleShot(0, self, self.focus_text)
+
+    def insert_link(self):
+        cursor = self.text.textCursor()
+        address = cursor.charFormat().anchorHref()
+        while True:
+            address, accepted = Prompt.ask_name(
+                self, "Вставить ссылку", "Введите адрес ссылки", address,
+                confirm_label="Вставить ссылку", field_label="Адрес ссылки",
+            )
+            if not accepted:
+                self.focus_text()
+                return
+            url = QUrl(address.strip(), QUrl.ParsingMode.StrictMode)
+            if url.isValid() and url.host() and url.scheme() in ("http", "https"):
+                break
+            Prompt.inform(self, "Вставить ссылку", "Введите полный адрес, начинающийся с https:// или http://.")
+
+        link_format = QTextCharFormat()
+        link_format.setAnchor(True)
+        link_format.setAnchorHref(url.toString())
+        link_format.setProperty(RichText.AUTO_LINK, False)
+        link_format.setFontUnderline(True)
+        link_format.setForeground(self.text.palette().color(QPalette.ColorRole.Link))
+        if cursor.hasSelection():
+            cursor.mergeCharFormat(link_format)
+            self.text.setTextCursor(cursor)
+        else:
+            original_format = self.text.currentCharFormat()
+            char_format = QTextCharFormat(original_format)
+            char_format.merge(link_format)
+            cursor.insertText(address.strip(), char_format)
+            self.text.setTextCursor(cursor)
+            self.text.setCurrentCharFormat(original_format)
+        self.focus_text()
+
+    def clear_formatting(self):
+        original = self.text.textCursor()
+        if not original.hasSelection():
+            self.text.setCurrentCharFormat(QTextCharFormat())
+            self.focus_text()
+            return
+
+        spans = list(self.text.text_fragments(self.text.document(), original.selectionStart(), original.selectionEnd()))
+        cursor = QTextCursor(original)
+        cursor.beginEditBlock()
+        for left, right, fmt in spans:
+            cleared = QTextCharFormat()
+            if fmt.isAnchor():
+                cleared.setAnchor(True)
+                cleared.setAnchorHref(fmt.anchorHref())
+                cleared.setAnchorNames(fmt.anchorNames())
+                cleared.setProperty(RichText.AUTO_LINK, fmt.boolProperty(RichText.AUTO_LINK))
+                cleared.setFontUnderline(True)
+                cleared.setForeground(self.text.palette().color(QPalette.ColorRole.Link))
+            cursor.setPosition(left)
+            cursor.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
+            cursor.setCharFormat(fmt)
+        cursor.endEditBlock()
+        self.text.setTextCursor(original)
+        self.focus_text()
+
+    def toggle_list(self, style, enabled):
+        original = self.text.textCursor()
+        cursor = QTextCursor(original)
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        last = self.text.document().findBlock(max(start, end - 1))
+        cursor.setPosition(start)
+        if original.hasSelection():
+            cursor.setPosition(last.position() + last.length() - 1, QTextCursor.MoveMode.KeepAnchor)
+        cursor.beginEditBlock()
+        if enabled:
+            current = cursor.currentList()
+            fmt = QTextListFormat()
+            fmt.setStyle(style)
+            fmt.setIndent(current.format().indent() if current is not None else 1)
+            cursor.createList(fmt)
+        else:
+            block = self.text.document().findBlock(start)
+            while block.isValid() and block.position() <= last.position():
+                current = block.textList()
+                if current is not None and current.format().style() == style:
+                    block_cursor = QTextCursor(block)
+                    fmt = block_cursor.blockFormat()
+                    fmt.setObjectIndex(-1)
+                    fmt.setIndent(max(0, current.format().indent() - 1))
+                    block_cursor.setBlockFormat(fmt)
+                block = block.next()
+        cursor.endEditBlock()
+        self.text.setTextCursor(original)
+        self.update_list_actions()
+        self.focus_text()
 
     def save(self):
         if self.save_changes():
@@ -1231,10 +1629,17 @@ def tree_document_icon(recent=False):
     return line_icon(path)
 
 
+def search_match_rank(name, query):
+    name = name.casefold()
+    if name == query:
+        return 0
+    return 1 if name.startswith(query) else 2
+
+
 def fill_template_tree(tree, store, query, expanded, recent_ids=()):
     all_folders = store.folders()
-    matching_folders = {folder_id for folder_id, _ in store.folders(query)} if query else ()
-    template_rows = store.tree_templates(query)
+    ranked = bool(query)
+    template_rows = store.tree_templates(query, match_folder_names=False)
     parents = {item.folder_id for item in template_rows if item.folder_id is not None}
     folder_items = {}
     template_items = {}
@@ -1243,11 +1648,15 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
     document = tree_document_icon()
     recent_rank = {key: rank for rank, key in enumerate(recent_ids)}
     recent_document = tree_document_icon(recent=True) if recent_rank else None
-    if recent_rank:
+    if ranked:
+        query_key = query.casefold()
+        ranks = {template.id: search_match_rank(template.name, query_key) for template in template_rows}
+        template_rows.sort(key=lambda template: ranks[template.id])
+    elif recent_rank:
         template_rows.sort(key=lambda template: recent_rank.get(template.id, len(recent_rank)))
     tree.clear()
     for folder_id, name in all_folders:
-        if query and folder_id not in matching_folders and folder_id not in parents:
+        if ranked and folder_id not in parents:
             continue
         item = QTreeWidgetItem(tree, [name])
         item.setIcon(0, closed_folder)
@@ -1265,21 +1674,72 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
             item.setToolTip(0, f"Недавно использован: {template.name}")
         template_items[template.id] = item
     promoted = {}
-    for key in recent_ids:
+    for key in template_items if ranked else recent_ids:
         item = template_items.get(key)
         if item is not None:
             row = item.parent() or item
-            promoted.setdefault(tree.indexOfTopLevelItem(row), row)
+            promoted.setdefault(tree.indexOfTopLevelItem(row), (row, ranks[key] if ranked else 0))
     for index in sorted(promoted, reverse=True):
         tree.takeTopLevelItem(index)
-    tree.insertTopLevelItems(0, list(promoted.values()))
-    recent_folders = {item.data(0, FOLDER_ROLE) for item in promoted.values()}
+    promoted_rows = (
+        [row for _, (row, _) in sorted(promoted.items(), key=lambda entry: (entry[1][1], entry[0]))]
+        if ranked else [row for row, _ in promoted.values()]
+    )
+    tree.insertTopLevelItems(0, promoted_rows)
+    recent_folders = {item.data(0, FOLDER_ROLE) for item in promoted_rows}
     for folder_id, item in folder_items.items():
         is_expanded = bool(query) or folder_id in expanded or folder_id in recent_folders
         item.setExpanded(is_expanded)
         if is_expanded:
             item.setIcon(0, open_folder)
     return folder_items, template_items
+
+
+class SearchMatchDelegate(QStyledItemDelegate):
+    def __init__(self, tree, query):
+        super().__init__(tree)
+        self.query = query
+
+    def paint(self, painter, option, index):
+        key = self.query.text().strip().casefold()
+        if not key or index.data(TEMPLATE_ROLE) is None:
+            super().paint(painter, option, index)
+            return
+
+        styled = QStyleOptionViewItem(option)
+        self.initStyleOption(styled, index)
+        style = styled.widget.style()
+        rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, styled, styled.widget)
+        rect.adjust(3, 0, -3, 0)
+        label = styled.fontMetrics.elidedText(styled.text, styled.textElideMode, rect.width())
+        offsets = []
+        position = 0
+        for character in label:
+            end = position + (2 if ord(character) > 0xFFFF else 1)
+            offsets.extend([(position, end)] * len(character.casefold()))
+            position = end
+        start = label.casefold().find(key)
+        if start < 0:
+            super().paint(painter, option, index)
+            return
+
+        match = QTextLayout.FormatRange()
+        match.start = offsets[start][0]
+        match.length = offsets[start + len(key) - 1][1] - match.start
+        match.format.setFontUnderline(True)
+        layout = QTextLayout(label, styled.font)
+        layout.setFormats([match])
+        layout.beginLayout()
+        line = layout.createLine()
+        layout.endLayout()
+        styled.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, styled, painter, styled.widget)
+        role = QPalette.ColorRole.HighlightedText if styled.state & QStyle.StateFlag.State_Selected else QPalette.ColorRole.Text
+        painter.save()
+        painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+        painter.setPen(styled.palette.color(role))
+        layout.draw(painter, rect.topLeft().toPointF() + QPoint(0, (rect.height() - int(line.height())) // 2).toPointF())
+        painter.restore()
 
 
 class ZoomableTree(QTreeWidget):
@@ -1323,6 +1783,7 @@ class Search(QDialog):
         self.query = QLineEdit(placeholderText="Найти шаблон")
         self.expanded_folders = set()
         self.results = ZoomableTree()
+        self.results.setItemDelegate(SearchMatchDelegate(self.results, self.query))
         self.results.setHeaderHidden(True)
         self.results.setUniformRowHeights(True)
         self.results.setExpandsOnDoubleClick(False)
@@ -1651,9 +2112,10 @@ class Home(QDialog):
         layout.setSpacing(gap)
         self.query = QLineEdit(placeholderText="Поиск по названию")
         add_search_clear_button(self.query)
-        self.query.textChanged.connect(self.refresh)
+        self.query.textChanged.connect(lambda: self.refresh(reset_selection=True))
         layout.addWidget(self.query)
         self.names = TemplateTree()
+        self.names.setItemDelegate(SearchMatchDelegate(self.names, self.query))
         self.names.setAccessibleName("Все шаблоны")
         self.names.itemExpanded.connect(lambda item: self.remember_expansion(item, True))
         self.names.itemCollapsed.connect(lambda item: self.remember_expansion(item, False))
@@ -1671,7 +2133,7 @@ class Home(QDialog):
         add = icon_button(
             outline_icon(((10, 3), (4, 3), (4, 18), (15, 18), (15, 10)),
                          ((7, 9), (9, 9)), ((7, 12), (12, 12)), ((7, 15), (12, 15)), *plus),
-            "Добавить шаблон", lambda: edit(folder_id=self.selected_folder()),
+            "Добавить шаблон", lambda: edit(),
         )
         self.new_folder = icon_button(
             outline_icon(
@@ -1724,17 +2186,20 @@ class Home(QDialog):
         self.resize(MAIN_WINDOW_SIZE[0], layout.sizeHint().height())
         self.refresh()
 
-    def refresh(self):
+    def refresh(self, *, reset_selection=False):
         query = self.query.text().strip()
-        current = self.names.currentItem()
+        current = None if reset_selection else self.names.currentItem()
         selected_folder = current.data(0, FOLDER_ROLE) if current is not None else None
         selected_template = current.data(0, TEMPLATE_ROLE) if current is not None else None
-        selected_ids = self.selected_template_ids()
-        selected_folders = self.selected_folder_ids()
+        selected_ids = [] if reset_selection else self.selected_template_ids()
+        selected_folders = [] if reset_selection else self.selected_folder_ids()
         with QSignalBlocker(self.names):
             folders, templates = fill_template_tree(self.names, self.store, query, self.expanded_folders)
             selection = folders.get(selected_folder) or templates.get(selected_template)
-            self.names.setCurrentItem(selection or self.names.topLevelItem(0))
+            first = self.names.topLevelItem(0)
+            if query and first is not None and first.childCount():
+                first = first.child(0)
+            self.names.setCurrentItem(selection or first)
             remaining = [folders[key] for key in selected_folders if key in folders]
             remaining.extend(templates[key] for key in selected_ids if key in templates)
             if remaining:
@@ -1775,6 +2240,14 @@ class Home(QDialog):
             menu.addAction("Создать папку", self.create_folder)
             menu.addAction("Создать шаблон", lambda: self.edit_template())
             return menu
+        template_ids = self.selected_template_ids()
+        if len(self.names.selectedItems()) > 1:
+            if template_ids:
+                label = "Переместить шаблоны в…" if self.selected_folder_ids() else "Переместить в…"
+                menu.addAction(label, lambda: self.choose_move_destination(template_ids))
+            menu.addAction("Удалить выбранное", self.delete_selected)
+            return menu
+
         folder_id = item.data(0, FOLDER_ROLE)
         if folder_id is not None:
             menu.addAction("Свернуть папку" if item.isExpanded() else "Развернуть папку", lambda: self.toggle_folder(item))
@@ -1786,10 +2259,9 @@ class Home(QDialog):
             menu.addAction("Изменить шаблон", self.edit_selected)
             menu.addAction("Изменить наименование", lambda: self.rename_template(template_id))
             menu.addSeparator()
-        if len(self.names.selectedItems()) > 1:
-            label = "Удалить выбранное"
-        else:
-            label = "Удалить папку" if folder_id is not None else "Удалить шаблон"
+        if template_ids:
+            menu.addAction("Переместить в…", lambda: self.choose_move_destination(template_ids))
+        label = "Удалить папку" if folder_id is not None else "Удалить шаблон"
         menu.addAction(label, self.delete_selected)
         return menu
 
@@ -1871,12 +2343,26 @@ class Home(QDialog):
                     item.setIcon(0, icon)
         self.update_actions(self.names.currentItem())
 
-    def selected_folder(self):
-        item = self.names.currentItem()
-        if item is not None:
-            folder = item.parent() or item
-            return folder.data(0, FOLDER_ROLE)
-        return None
+    def choose_move_destination(self, template_ids):
+        dialog = Prompt(self, "Переместить в папку", "Выберите папку для перемещения")
+        folders = FolderPicker()
+        folders.setMaxVisibleItems(2)
+        folders.setAccessibleName("Папка назначения")
+        folders.addItem("Без папки", None)
+        for folder_id, name in self.store.folders():
+            folders.addItem(name, folder_id)
+        dialog.content.insertWidget(1, folders)
+        dialog.add_icon_choices("Переместить", confirm_default=True)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        folder_id = folders.currentData()
+        dialog.deleteLater()
+        if accepted:
+            moving = [
+                key for key in template_ids
+                if (template := self.store.info(key)) is not None and template.folder_id != folder_id
+            ]
+            if moving:
+                self.move_templates(moving, folder_id, None, False)
 
     def move_templates(self, template_ids, folder_id, anchor, after):
         try:
@@ -2046,6 +2532,8 @@ class Trash(QDialog):
         self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.items.setIconSize(QSize(18, 18))
         self.items.setUniformRowHeights(True)
+        self.items.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.items.customContextMenuRequested.connect(self.show_item_menu)
         layout.addWidget(self.items)
         panel = QWidget(self.items)
         self.actions_panel = panel
@@ -2124,6 +2612,19 @@ class Trash(QDialog):
         self.clear_button.setEnabled(has_items)
         self.restore_button.setEnabled(has_items)
 
+    def show_item_menu(self, position):
+        item = self.items.itemAt(position)
+        if item is None:
+            return
+        flag = (QItemSelectionModel.SelectionFlag.NoUpdate if item.isSelected()
+                else QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.items.setCurrentItem(item, 0, flag)
+        menu = QMenu(self.items)
+        label = "Восстановить выбранное" if len(self.items.selectedItems()) > 1 else "Восстановить"
+        menu.addAction(label, self.restore_selected)
+        menu.exec(self.items.viewport().mapToGlobal(position))
+        menu.deleteLater()
+
     def restore_selected(self):
         selected = self.items.selectedItems()
         folder_ids = [key for item in selected if (key := item.data(0, FOLDER_ROLE)) is not None]
@@ -2161,9 +2662,12 @@ class AppWindows(QObject):
         self.history = []
         self.history_index = -1
         self.backup_dirty = False
+        self.backup_check_pending = bool(settings.value("backupDirectory", "", type=str))
         self.backup_error = ""
         self.backup_timer = QTimer(self, singleShot=True, interval=BACKUP_DELAY_MS)
-        self.backup_timer.timeout.connect(self.save_scheduled_backup)
+        self.backup_timer.timeout.connect(self.sync_backup)
+        if self.backup_check_pending:
+            self.backup_timer.start()
         self.set_taskbar_window(self.search)
         self.set_taskbar_window(self.home)
         self.search.home_requested.connect(self.show_home)
@@ -2247,6 +2751,8 @@ class AppWindows(QObject):
             editor.done(QDialog.DialogCode.Rejected)
         elif self.active is not None:
             if self.active is self.onboarding:
+                if not self.onboarding.confirm_leaving_backup_unconfigured():
+                    return False
                 self.complete_onboarding()
             self.active.hide()
         return True
@@ -2281,7 +2787,7 @@ class AppWindows(QObject):
                 folder_id = None
             window = Editor(self.store, template_id, folder_id=folder_id)
             self.set_taskbar_window(window)
-            window.saved.connect(self.refresh)
+            window.saved.connect(self.template_saved)
             window.finished.connect(lambda: self.finish_edit(window))
         if history_index is not None:
             self.history_index = history_index
@@ -2333,6 +2839,7 @@ class AppWindows(QObject):
             self.settings.value("darkTheme", False, type=bool),
             self.settings.value("backupDirectory", "", type=str),
             icon_button, outline_icon, backup_folder_icon(),
+            self.confirm_skip_backup,
         )
         self.set_taskbar_window(self.onboarding)
         self.onboarding.theme_changed.connect(self.theme_requested)
@@ -2409,27 +2916,93 @@ class AppWindows(QObject):
         if self.settings.value("backupDirectory", "", type=str):
             self.backup_timer.start()
 
-    def save_scheduled_backup(self):
+    def template_saved(self):
+        self.refresh()
+        self.sync_backup()
+
+    def sync_backup(self, *, report_error=False):
         directory = self.settings.value("backupDirectory", "", type=str)
-        if directory and self.backup_dirty:
-            self.write_backup(Path(directory), report_error=False)
+        if not directory:
+            return True
+        directory = Path(directory)
+        try:
+            backup_exists = (directory / BACKUP_FILENAME).is_file()
+        except OSError:
+            backup_exists = False
+        if not (self.backup_dirty or self.backup_check_pending or self.backup_error or not backup_exists):
+            return True
+        return self.write_backup(directory, report_error=report_error)
+
+    def commit_session(self, _manager):
+        # Windows is already ending the session, so flush synchronously without a dialog.
+        self.sync_backup()
+
+    @staticmethod
+    def confirm_skip_backup(parent):
+        return AppWindows.run_backup_warning(
+            parent, "Продолжить без резервной копии?",
+            f"{BACKUP_RISK_MESSAGE}\n\nРезервное копирование можно настроить позже через меню трея.",
+            "Продолжить без резервной копии",
+        )
+
+    @staticmethod
+    def confirm_disable_backup(parent):
+        return AppWindows.run_backup_warning(
+            parent, "Отключить резервное копирование?",
+            f"{BACKUP_RISK_MESSAGE}\n\nСозданные копии останутся в выбранной папке и больше не будут обновляться.",
+            "Отключить резервное копирование",
+        )
+
+    @staticmethod
+    def run_backup_warning(previous, title, message, confirm_label):
+        dialog = Prompt(None, title, message)
+        dialog.add_icon_choices(confirm_label, confirm_default=False)
+        restore_previous = previous is not None and previous.isVisible()
+        if restore_previous:
+            dialog.adjustSize()
+            dialog.move(previous.frameGeometry().center() - dialog.rect().center())
+            previous.hide()
+        try:
+            return dialog.run() == QDialog.DialogCode.Accepted
+        finally:
+            if restore_previous:
+                previous.show()
+                previous.activateWindow()
 
     def show_backup_settings(self):
         if QApplication.activeModalWidget() is not None:
             return
         directory = self.settings.value("backupDirectory", "", type=str)
+        parent = self.active if self.active is not None and self.active.isVisible() and not self.active.isMinimized() else None
+        disable = 2
+        while True:
+            choice = self.ask_backup_settings(parent, directory, disable)
+            if choice != disable or self.confirm_disable_backup(parent):
+                break
+        if choice == disable:
+            self.settings.remove("backupDirectory")
+            self.settings.sync()
+            self.backup_timer.stop()
+            self.backup_check_pending = False
+            self.backup_error = ""
+        elif choice == QDialog.DialogCode.Accepted:
+            self.choose_backup_directory(parent)
+
+    def ask_backup_settings(self, parent, directory, disable):
         if directory:
             message = (
                 f"Файл резервной копии:\n{Path(directory) / BACKUP_FILENAME}\n\n"
-                "Копия обновляется после изменений и при выходе. Сохраняются две предыдущие версии."
+                "Копия обновляется после изменений, при выходе и завершении работы Windows. "
+                "Сохраняются две предыдущие версии."
             )
             if self.backup_error:
                 message += f"\n\nПоследняя запись не удалась:\n{self.backup_error}"
         else:
-            message = "Выберите папку для резервных копий. TaskHelper будет обновлять JSON после изменений и при выходе."
-        parent = self.active if self.active is not None and self.active.isVisible() and not self.active.isMinimized() else None
+            message = (
+                "Резервное копирование отключено. Выберите папку, чтобы TaskHelper автоматически сохранял "
+                "и обновлял копию шаблонов."
+            )
         dialog = Prompt(parent, "Резервная копия", message)
-        disable = 2
         if directory:
             disable_icon = outline_icon(
                 ((4, 8), (4, 17), (13, 17), (13, 15)),
@@ -2447,14 +3020,7 @@ class AppWindows(QObject):
         choose.setDefault(True)
         dialog.actions.addWidget(choose)
         choose.setFocus()
-        choice = dialog.run()
-        if choice == disable:
-            self.settings.remove("backupDirectory")
-            self.settings.sync()
-            self.backup_timer.stop()
-            self.backup_error = ""
-        elif choice == QDialog.DialogCode.Accepted:
-            self.choose_backup_directory(parent)
+        return dialog.run()
 
     def choose_backup_directory(self, parent):
         directory = self.settings.value("backupDirectory", "", type=str)
@@ -2479,14 +3045,15 @@ class AppWindows(QObject):
                 )
             return False
         self.backup_dirty = False
+        self.backup_check_pending = False
         self.backup_error = ""
+        self.backup_timer.stop()
         return True
 
     def quit(self):
         if not self.leave():
             return
-        directory = self.settings.value("backupDirectory", "", type=str)
-        if directory and not self.write_backup(Path(directory)):
+        if not self.sync_backup(report_error=True):
             self.show_home()
             return
         self.backup_timer.stop()
@@ -2546,6 +3113,9 @@ def main():
 
     windows = AppWindows(store, settings)
     app.installEventFilter(windows)
+    app.commitDataRequest.connect(windows.commit_session, Qt.ConnectionType.DirectConnection)
+    # Keep a native top-level window available for Windows session messages while in the tray.
+    windows.home.winId()
 
     def toggle_from_shortcut():
         while listener.hasPendingConnections():
@@ -2562,7 +3132,7 @@ def main():
     menu.addAction("Обучение", windows.show_training)
     add_theme_action(menu, app, settings, windows)
     add_auto_update_action(menu, settings)
-    menu.addAction("Резервная копия", windows.show_backup_settings)
+    add_backup_action(menu, settings, windows.show_backup_settings)
     menu.addSeparator()
     menu.addAction("Выход", windows.quit)
     tray.setContextMenu(menu)

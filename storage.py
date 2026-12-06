@@ -141,13 +141,18 @@ class TemplateStore:
         ).fetchone()
         return Template(*row) if row else None
 
-    def tree_templates(self, query=""):
+    def tree_templates(self, query="", *, match_folder_names=True):
         key = query.strip().casefold()
+        match = "instr(templates.name_key, ?) > 0"
+        parameters = (key,)
+        if match_folder_names:
+            match += " OR instr(folders.name_key, ?) > 0"
+            parameters += (key,)
         return [Template(*row) for row in self.db.execute(
             """SELECT templates.id, templates.name, folder_id FROM templates
                LEFT JOIN folders ON folders.id = folder_id
-               WHERE deleted_at IS NULL AND (instr(templates.name_key, ?) > 0 OR instr(folders.name_key, ?) > 0)
-               ORDER BY templates.sort_order, templates.name_key""", (key, key),
+               WHERE deleted_at IS NULL AND (""" + match + """)
+               ORDER BY templates.sort_order, templates.name_key""", parameters,
         )]
 
     def has_templates(self, folder=ALL_FOLDERS):
