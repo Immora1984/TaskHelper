@@ -86,6 +86,19 @@ class TemplateStore:
                     if version == 0 and legacy_path is not None and legacy_path.exists():
                         self._import(*self._read_json(legacy_path))
                     self.db.execute("PRAGMA user_version = 4")
+            if version < 5:
+                with self.db:
+                    self.db.execute("BEGIN")
+                    self.db.execute("""
+                        CREATE TABLE trashed_folders (
+                            id INTEGER PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            sort_order INTEGER NOT NULL,
+                            restored_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL
+                        )
+                    """)
+                    self.db.execute("ALTER TABLE templates ADD COLUMN trash_folder_id INTEGER REFERENCES trashed_folders(id)")
+                    self.db.execute("PRAGMA user_version = 5")
         except Exception:
             self.db.close()
             raise
@@ -275,9 +288,32 @@ class TemplateStore:
         return deleted[0][0] if deleted else None
 
     def delete_templates(self, template_ids):
+        _, deleted = self.delete_selection([], template_ids)
+        return deleted
+
+    def delete_selection(self, folder_ids, template_ids):
+        archived_folders = []
         deleted = []
         timestamp = time.time_ns()
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for folder_id in folder_ids:
+                folder = self.db.execute(
+                    "SELECT name, sort_order FROM folders WHERE id = ?", (folder_id,),
+                ).fetchone()
+                if folder is None:
+                    continue
+                archive = self.db.execute(
+                    "INSERT INTO trashed_folders(name, sort_order) VALUES (?, ?)", folder,
+                ).lastrowid
+                archived_folders.append(archive)
+                self.db.execute(
+                    """UPDATE templates SET deleted_at = ?, trash_folder_id = ?
+                       WHERE folder_id = ? AND deleted_at IS NULL""",
+                    (timestamp, archive, folder_id),
+                )
+                self.db.execute("UPDATE templates SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
+                self.db.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
             for key in template_ids:
                 row = self.db.execute(
                     "UPDATE templates SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL RETURNING id, name",
@@ -285,25 +321,21 @@ class TemplateStore:
                 ).fetchone()
                 if row is not None:
                     deleted.append(row)
-        return deleted
-
-    def delete_folder(self, folder_id, with_templates=False):
-        with self.db:
-            if with_templates:
-                self.db.execute(
-                    "UPDATE templates SET deleted_at = ? WHERE folder_id = ? AND deleted_at IS NULL",
-                    (time.time_ns(), folder_id),
-                )
-            else:
-                for template in self.search(folder=folder_id):
-                    self._place(template.id, self._unique_name(template.name, None), None)
-            self.db.execute("UPDATE templates SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
-            self.db.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+        return archived_folders, deleted
 
     def deleted(self):
         return self.db.execute(
             "SELECT id, name FROM templates WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
         ).fetchall()
+
+    def trash_contents(self):
+        folders = self.db.execute("SELECT id, name FROM trashed_folders ORDER BY id DESC").fetchall()
+        templates = self.db.execute("""
+            SELECT id, name, trash_folder_id FROM templates
+            WHERE deleted_at IS NOT NULL
+            ORDER BY deleted_at DESC, sort_order, id
+        """).fetchall()
+        return folders, templates
 
     def clear_trash(self):
         with self.db:
@@ -311,6 +343,7 @@ class TemplateStore:
                 "DELETE FROM contents WHERE id IN (SELECT id FROM templates WHERE deleted_at IS NOT NULL)"
             )
             self.db.execute("DELETE FROM templates WHERE deleted_at IS NOT NULL")
+            self.db.execute("DELETE FROM trashed_folders")
 
     def restore(self, template_id, name):
         self.restore_templates([(template_id, name)])
@@ -318,18 +351,67 @@ class TemplateStore:
     def restore_templates(self, templates):
         with self.db:
             for template_id, name in templates:
-                name = name.strip()
-                if not name:
-                    raise ValueError("Введите название шаблона")
-                row = self.db.execute(
-                    "SELECT folder_id FROM templates WHERE id = ? AND deleted_at IS NOT NULL", (template_id,)
-                ).fetchone()
-                if row is not None:
-                    name = self._unique_name(name, row[0])
-                    self.db.execute(
-                        "UPDATE templates SET name = ?, name_key = ?, deleted_at = NULL WHERE id = ?",
-                        (name, name.casefold(), template_id),
-                    )
+                self._restore_template(template_id, name)
+
+    def restore_selection(self, folder_ids, template_ids):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for archive in folder_ids:
+                if self._restore_folder_location(archive) is None:
+                    continue
+                rows = self.db.execute(
+                    "SELECT id FROM templates WHERE trash_folder_id = ? ORDER BY sort_order, id", (archive,),
+                ).fetchall()
+                for (template_id,) in rows:
+                    self._restore_template(template_id)
+                self.db.execute("DELETE FROM trashed_folders WHERE id = ?", (archive,))
+            for template_id in template_ids:
+                self._restore_template(template_id)
+
+    def _restore_folder_location(self, archive):
+        row = self.db.execute(
+            "SELECT name, sort_order, restored_folder_id FROM trashed_folders WHERE id = ?", (archive,),
+        ).fetchone()
+        if row is None:
+            return None
+        name, sort_order, folder_id = row
+        if folder_id is not None:
+            return folder_id
+        candidate = name
+        suffix = 2
+        while self.db.execute("SELECT 1 FROM folders WHERE name_key = ?", (candidate.casefold(),)).fetchone():
+            candidate = f"{name} ({suffix})"
+            suffix += 1
+        folder_id = self._insert_folder(candidate)
+        self.db.execute("UPDATE folders SET sort_order = ? WHERE id = ?", (sort_order, folder_id))
+        self.db.execute("UPDATE trashed_folders SET restored_folder_id = ? WHERE id = ?", (folder_id, archive))
+        return folder_id
+
+    def _restore_template(self, template_id, name=None):
+        row = self.db.execute(
+            "SELECT name, folder_id, trash_folder_id FROM templates WHERE id = ? AND deleted_at IS NOT NULL",
+            (template_id,),
+        ).fetchone()
+        if row is None:
+            return
+        original_name, folder_id, archive = row
+        name = original_name if name is None else name.strip()
+        if not name:
+            raise ValueError("Введите название шаблона")
+        if archive is not None:
+            folder_id = self._restore_folder_location(archive)
+        name = self._unique_name(name, folder_id)
+        self.db.execute(
+            """UPDATE templates SET name = ?, name_key = ?, folder_id = ?, deleted_at = NULL,
+                       trash_folder_id = NULL WHERE id = ?""",
+            (name, name.casefold(), folder_id, template_id),
+        )
+        if archive is not None:
+            self.db.execute(
+                """DELETE FROM trashed_folders WHERE id = ?
+                   AND NOT EXISTS (SELECT 1 FROM templates WHERE trash_folder_id = ?)""",
+                (archive, archive),
+            )
 
     @staticmethod
     def _read_json(path):
