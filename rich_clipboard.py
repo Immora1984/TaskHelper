@@ -110,8 +110,12 @@ def clipboard_data(cursor):
     document = QTextDocument()
     document.setDefaultFont(cursor.document().defaultFont())
     QTextCursor(document).insertFragment(QTextDocumentFragment(cursor))
+    html = document.toHtml()
+    # Qt uses these markers for the native Windows HTML clipboard offsets.
+    html = re.sub(r"<body\b[^>]*>", r"\g<0><!--StartFragment-->", html, count=1)
+    html = html.replace("</body>", "<!--EndFragment--></body>", 1)
     mime = QMimeData()
-    mime.setText(document.toPlainText())
-    mime.setHtml(document.toHtml())
+    mime.setHtml(html)
     mime.setData('application/x-qt-windows-mime;value="Rich Text Format"', selection_rtf(document))
+    mime.setText(document.toPlainText())
     return mime

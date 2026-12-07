@@ -527,29 +527,63 @@ class RichText(QTextEdit):
     def normalize_document_style(cls, document):
         cursor = QTextCursor(document)
         link_color = QColor(TEMPLATE_LINK_COLOR)
+        background = QTextFormat.Property.BackgroundBrush
         cursor.beginEditBlock()
         cls.normalize_block_style(document, 0, document.characterCount() - 1)
         for left, right, fmt in list(cls.text_fragments(document, 0, document.characterCount() - 1)):
             link = fmt.isAnchor() and bool(fmt.anchorHref())
-            if fmt.fontFamilies() == [TEMPLATE_FONT_FAMILY] and (not link or fmt.foreground().color() == link_color):
+            if (fmt.fontFamilies() == [TEMPLATE_FONT_FAMILY] and not fmt.hasProperty(background)
+                    and (not link or fmt.foreground().color() == link_color)):
                 continue
             fmt.setFontFamilies([TEMPLATE_FONT_FAMILY])
+            fmt.clearProperty(background)
             if link:
                 fmt.setForeground(link_color)
             cursor.setPosition(left)
             cursor.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
             cursor.setCharFormat(fmt)
         cursor.endEditBlock()
+        cls.strip_frame_backgrounds(document, 0, document.characterCount() - 1)
+
+    @staticmethod
+    def strip_frame_backgrounds(document, start, end):
+        background = QTextFormat.Property.BackgroundBrush
+        pending = [document.rootFrame()]
+        colored = []
+        while pending:
+            frame = pending.pop()
+            if frame.lastPosition() < start or frame.firstPosition() > end:
+                continue
+            fmt = frame.frameFormat()
+            if fmt.hasProperty(background):
+                fmt.clearProperty(background)
+                colored.append((frame, fmt))
+            pending.extend(frame.childFrames())
+        if colored:
+            cursor = QTextCursor(document)
+            cursor.joinPreviousEditBlock()
+            for frame, fmt in colored:
+                frame.setFrameFormat(fmt)
+            cursor.endEditBlock()
 
     @staticmethod
     def normalize_block_style(document, start, end, *, strip_color=False):
         block = document.findBlock(start)
         foreground = QTextFormat.Property.ForegroundBrush
+        background = QTextFormat.Property.BackgroundBrush
+        paragraph_properties = (background, QTextFormat.Property.LineHeight, QTextFormat.Property.LineHeightType)
         while block.isValid() and block.position() <= end:
             cursor = QTextCursor(block)
+            paragraph = cursor.blockFormat()
+            if any(paragraph.hasProperty(prop) for prop in paragraph_properties):
+                for prop in paragraph_properties:
+                    paragraph.clearProperty(prop)
+                cursor.setBlockFormat(paragraph)
             fmt = cursor.blockCharFormat()
-            if fmt.fontFamilies() != [TEMPLATE_FONT_FAMILY] or (strip_color and fmt.hasProperty(foreground)):
+            if (fmt.fontFamilies() != [TEMPLATE_FONT_FAMILY] or fmt.hasProperty(background)
+                    or (strip_color and fmt.hasProperty(foreground))):
                 fmt.setFontFamilies([TEMPLATE_FONT_FAMILY])
+                fmt.clearProperty(background)
                 if strip_color:
                     fmt.clearProperty(foreground)
                 cursor.setBlockCharFormat(fmt)
@@ -585,9 +619,11 @@ class RichText(QTextEdit):
             if end > start:
                 self.normalize_block_style(self.document(), start, end, strip_color=True)
             foreground = QTextFormat.Property.ForegroundBrush
+            background = QTextFormat.Property.BackgroundBrush
             link_color = self.palette().color(QPalette.ColorRole.Link)
             for left, right, fmt in list(self.text_fragments(self.document(), start, end)):
                 fmt.setFontFamilies([TEMPLATE_FONT_FAMILY])
+                fmt.clearProperty(background)
                 if fmt.isAnchor() and fmt.anchorHref():
                     fmt.setForeground(link_color)
                 elif fmt.hasProperty(foreground):
@@ -598,6 +634,8 @@ class RichText(QTextEdit):
             self.linkify(self.document().findBlock(start), self.textCursor().block())
         finally:
             cursor.endEditBlock()
+        if end > start:
+            self.strip_frame_backgrounds(self.document(), start, end)
 
     @staticmethod
     def text_fragments(document, start, end):
