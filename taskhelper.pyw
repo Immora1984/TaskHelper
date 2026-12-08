@@ -1412,7 +1412,7 @@ class Editor(QDialog):
                 cleared.setForeground(self.text.palette().color(QPalette.ColorRole.Link))
             cursor.setPosition(left)
             cursor.setPosition(right, QTextCursor.MoveMode.KeepAnchor)
-            cursor.setCharFormat(fmt)
+            cursor.setCharFormat(cleared)
         cursor.endEditBlock()
         self.text.setTextCursor(original)
         self.focus_text()
