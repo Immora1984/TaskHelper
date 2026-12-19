@@ -12,7 +12,7 @@ from threading import Thread
 
 from PySide6.QtCore import (
     QAbstractNativeEventFilter, QEvent, QItemSelectionModel, QLibraryInfo, QLockFile,
-    QObject, QPoint, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
+    QMimeData, QObject, QPoint, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QColor, QCursor, QDesktopServices, QDrag, QFont, QIcon, QIconEngine, QImage, QKeySequence,
@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from storage import BACKUP_FILENAME, TemplateStore
-from rich_clipboard import clipboard_data, image_as_png
+from rich_clipboard import clipboard_data, html_fragment_with_context, image_as_png
 from onboarding import FirstRun, Tutorial
 from updater import AUTO_UPDATE_KEY, LAUNCHER_PAYLOAD, READY_ENV, REPOSITORY, legacy_launcher, replace_legacy_launcher
 
@@ -42,6 +42,7 @@ TEMPLATE_LINK_COLOR = "#1744ac"
 BACKUP_DELAY_MS = 3000
 BACKUP_RISK_MESSAGE = "Без актуальной резервной копии при сбое или потере данных на диске можно потерять все шаблоны и папки."
 MAIN_WINDOW_SIZE = (640, 400)
+SEARCH_WINDOW_SIZE = (1120, 680)
 HOME_TOOL_BUTTON_SIZE = 28
 HOME_TOOL_GROUP_PADDING = 3
 FOLDER_ROLE = Qt.ItemDataRole.UserRole
@@ -575,9 +576,12 @@ class RichText(QTextEdit):
         while block.isValid() and block.position() <= end:
             cursor = QTextCursor(block)
             paragraph = cursor.blockFormat()
-            if any(paragraph.hasProperty(prop) for prop in paragraph_properties):
-                for prop in paragraph_properties:
-                    paragraph.clearProperty(prop)
+            original_paragraph = cursor.blockFormat()
+            for prop in paragraph_properties:
+                paragraph.clearProperty(prop)
+            if block.textList() is not None:
+                RichText.normalize_list_paragraph(paragraph)
+            if paragraph != original_paragraph:
                 cursor.setBlockFormat(paragraph)
             fmt = cursor.blockCharFormat()
             if (fmt.fontFamilies() != [TEMPLATE_FONT_FAMILY] or fmt.hasProperty(background)
@@ -588,6 +592,15 @@ class RichText(QTextEdit):
                     fmt.clearProperty(foreground)
                 cursor.setBlockCharFormat(fmt)
             block = block.next()
+
+    @staticmethod
+    def normalize_list_paragraph(paragraph):
+        paragraph.setLeftMargin(0)
+        paragraph.setRightMargin(0)
+        paragraph.setTextIndent(0)
+        paragraph.setIndent(0)
+        paragraph.setTopMargin(0)
+        paragraph.setBottomMargin(0)
 
     def insert_image(self, image):
         png = image_as_png(image)
@@ -610,6 +623,12 @@ class RichText(QTextEdit):
                 image = image.toImage()
             if isinstance(image, QImage) and self.insert_image(image):
                 return
+        if source.hasHtml():
+            html = html_fragment_with_context(source.html())
+            if html is not None:
+                prepared = QMimeData()
+                prepared.setHtml(html)
+                source = prepared
         cursor = self.textCursor()
         start = cursor.selectionStart()
         cursor.beginEditBlock()
@@ -636,6 +655,7 @@ class RichText(QTextEdit):
             cursor.endEditBlock()
         if end > start:
             self.strip_frame_backgrounds(self.document(), start, end)
+        self.ensureCursorVisible()
 
     @staticmethod
     def text_fragments(document, start, end):
@@ -658,17 +678,21 @@ class RichText(QTextEdit):
             return
         cursor = self.textCursor()
         first = self.document().findBlock(cursor.selectionStart())
+        scroll = self.verticalScrollBar()
+        scroll_position = scroll.value()
         cursor.beginEditBlock()
         try:
             super().keyPressEvent(event)
             self.linkify(first, self.textCursor().block())
         finally:
             cursor.endEditBlock()
+        scroll.setValue(scroll_position)
+        self.ensureCursorVisible()
 
     def linkify(self, first=None, last=None, *, existing_only=False):
         document = self.document()
         block = document.begin() if first is None else first
-        cursor = QTextCursor(document)
+        cursor = self.textCursor()
         cursor.beginEditBlock()
         try:
             while block.isValid():
@@ -1432,6 +1456,13 @@ class Editor(QDialog):
             fmt.setStyle(style)
             fmt.setIndent(current.format().indent() if current is not None else 1)
             cursor.createList(fmt)
+            block = self.text.document().findBlock(start)
+            while block.isValid() and block.position() <= last.position():
+                block_cursor = QTextCursor(block)
+                paragraph = block_cursor.blockFormat()
+                self.text.normalize_list_paragraph(paragraph)
+                block_cursor.setBlockFormat(paragraph)
+                block = block.next()
         else:
             block = self.text.document().findBlock(start)
             while block.isValid() and block.position() <= last.position():
@@ -1588,11 +1619,12 @@ class CopyNotice(TransientNotice):
 
 def raise_window(window):
     geometry = getattr(window, "restore_geometry", None)
-    if geometry is not None:
-        geometry.prepare_reopen()
+    maximize = geometry is not None and geometry.prepare_reopen()
     if window.isMinimized():
         window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)
     window.show()
+    if maximize:
+        window.showMaximized()
     window.raise_()
     window.activateWindow()
 
@@ -1623,14 +1655,15 @@ class WindowRestoreGeometry(QObject):
 
     def prepare_reopen(self):
         window = self.window
-        if window.isVisible() or not window.isMaximized() or self.normal_bounds is None:
-            return
-        # Reapply the normal rectangle before Windows recreates the maximized placement.
-        state = window.windowState() & ~Qt.WindowState.WindowMinimized
-        window.setWindowState(state & ~Qt.WindowState.WindowMaximized)
-        window.setGeometry(self.normal_bounds)
-        window.setWindowState(state)
+        if window.isVisible() or not window.isMaximized():
+            return False
+        # Let Qt show a normal window before maximizing it so the native
+        # client area and the widget layout are resized in the same transition.
+        window.setWindowState(window.windowState() & ~(Qt.WindowState.WindowMinimized | Qt.WindowState.WindowMaximized))
+        if self.normal_bounds is not None:
+            window.setGeometry(self.normal_bounds)
         self.restore_timer.stop()
+        return True
 
 
 def tree_folder_icon(expanded):
@@ -1813,7 +1846,7 @@ class Search(QDialog):
         self.store = store
         self.copy_notice = CopyNotice()
         self.setWindowTitle("TaskHelper")
-        self.resize(*MAIN_WINDOW_SIZE)
+        self.resize(*SEARCH_WINDOW_SIZE)
         layout = QVBoxLayout(self)
         gap = 6
         layout.setContentsMargins(gap, gap, gap, gap)
@@ -2234,12 +2267,17 @@ class Home(QDialog):
         with QSignalBlocker(self.names):
             folders, templates = fill_template_tree(self.names, self.store, query, self.expanded_folders)
             selection = folders.get(selected_folder) or templates.get(selected_template)
+            if selection is not None and selection.parent() is not None and not selection.parent().isExpanded():
+                selection = selection.parent()
             first = self.names.topLevelItem(0)
             if query and first is not None and first.childCount():
                 first = first.child(0)
             self.names.setCurrentItem(selection or first)
             remaining = [folders[key] for key in selected_folders if key in folders]
-            remaining.extend(templates[key] for key in selected_ids if key in templates)
+            remaining.extend(
+                templates[key] for key in selected_ids if key in templates
+                and (templates[key].parent() is None or templates[key].parent().isExpanded())
+            )
             if remaining:
                 self.names.clearSelection()
                 self.names.setCurrentItem(selection if selection in remaining else remaining[0], 0,

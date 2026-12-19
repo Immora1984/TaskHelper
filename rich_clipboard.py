@@ -1,6 +1,7 @@
 import base64
 import binascii
 import re
+from html.parser import HTMLParser
 from urllib.parse import quote
 
 from PySide6.QtCore import QBuffer, QIODevice, QMimeData
@@ -13,6 +14,55 @@ BULLET_MARKERS = {
     QTextListFormat.Style.ListCircle: "◦",
     QTextListFormat.Style.ListSquare: "▪",
 }
+
+
+class FragmentContext(HTMLParser):
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                 "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.open_tags = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.VOID_TAGS:
+            self.open_tags.append((tag, self.get_starttag_text()))
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.open_tags) - 1, -1, -1):
+            if self.open_tags[index][0] == tag:
+                del self.open_tags[index:]
+                break
+
+
+def html_fragment_with_context(html):
+    # QTextEdit otherwise discards styling on elements surrounding the
+    # clipboard's selection markers, such as a bold span or list item.
+    start = re.search(r"<!--\s*StartFragment\s*-->", html, re.IGNORECASE)
+    if start is None:
+        return None
+    end = re.search(r"<!--\s*EndFragment\s*-->", html[start.end():], re.IGNORECASE)
+    if end is None:
+        return None
+    prefix = html[:start.start()]
+    fragment = html[start.end():start.end() + end.start()]
+    context = FragmentContext()
+    try:
+        context.feed(prefix)
+        ancestors = context.open_tags[:]
+        context.feed(fragment)
+    except (ValueError, AssertionError):
+        return None
+    if not ancestors:
+        return fragment
+    head = re.search(r"<head\b[^>]*>.*?</head\s*>", prefix, re.IGNORECASE | re.DOTALL)
+    opening = []
+    for tag, original in ancestors:
+        opening.append(original)
+        if tag == "html" and head is not None:
+            opening.append(head.group())
+    closing = [f"</{tag}>" for tag, _ in reversed(context.open_tags)]
+    return "".join(opening) + fragment + "".join(closing)
 
 
 def image_as_png(image):
