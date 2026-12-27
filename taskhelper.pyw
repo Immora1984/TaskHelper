@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QTextEdit, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget,
 )
 
-from storage import BACKUP_FILENAME, TemplateStore
+from storage import BACKUP_FILENAME, TemplateStore, template_search_keys
 from rich_clipboard import clipboard_data, html_fragment_with_context, image_as_png
 from onboarding import FirstRun, Tutorial
 from updater import AUTO_UPDATE_KEY, LAUNCHER_PAYLOAD, READY_ENV, REPOSITORY, legacy_launcher, replace_legacy_launcher
@@ -1700,11 +1700,16 @@ def tree_document_icon(recent=False):
     return line_icon(path)
 
 
-def search_match_rank(name, query):
+def search_match_rank(name, keys):
     name = name.casefold()
-    if name == query:
-        return 0
-    return 1 if name.startswith(query) else 2
+    for index, key in enumerate(keys):
+        if name == key:
+            return index, 0
+        if name.startswith(key):
+            return index, 1
+        if key in name:
+            return index, 2
+    return len(keys), 0
 
 
 def fill_template_tree(tree, store, query, expanded, recent_ids=()):
@@ -1720,8 +1725,8 @@ def fill_template_tree(tree, store, query, expanded, recent_ids=()):
     recent_rank = {key: rank for rank, key in enumerate(recent_ids)}
     recent_document = tree_document_icon(recent=True) if recent_rank else None
     if ranked:
-        query_key = query.casefold()
-        ranks = {template.id: search_match_rank(template.name, query_key) for template in template_rows}
+        keys = template_search_keys(query)
+        ranks = {template.id: search_match_rank(template.name, keys) for template in template_rows}
         template_rows.sort(key=lambda template: ranks[template.id])
     elif recent_rank:
         template_rows.sort(key=lambda template: recent_rank.get(template.id, len(recent_rank)))
@@ -1772,8 +1777,8 @@ class SearchMatchDelegate(QStyledItemDelegate):
         self.query = query
 
     def paint(self, painter, option, index):
-        key = self.query.text().strip().casefold()
-        if not key or index.data(TEMPLATE_ROLE) is None:
+        keys = template_search_keys(self.query.text())
+        if not keys[0] or index.data(TEMPLATE_ROLE) is None:
             super().paint(painter, option, index)
             return
 
@@ -1783,16 +1788,19 @@ class SearchMatchDelegate(QStyledItemDelegate):
         rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, styled, styled.widget)
         rect.adjust(3, 0, -3, 0)
         label = styled.fontMetrics.elidedText(styled.text, styled.textElideMode, rect.width())
+        label_key = label.casefold()
+        key = next((key for key in keys if key in label_key), None)
+        if key is None:
+            super().paint(painter, option, index)
+            return
+
         offsets = []
         position = 0
         for character in label:
             end = position + (2 if ord(character) > 0xFFFF else 1)
             offsets.extend([(position, end)] * len(character.casefold()))
             position = end
-        start = label.casefold().find(key)
-        if start < 0:
-            super().paint(painter, option, index)
-            return
+        start = label_key.index(key)
 
         match = QTextLayout.FormatRange()
         match.start = offsets[start][0]
@@ -1820,6 +1828,44 @@ class ZoomableTree(QTreeWidget):
         self.base_font = self.font()
         self.base_icon_size = QSize(18, 18)
         self.setIconSize(self.base_icon_size)
+
+    def enable_template_navigation(self, query):
+        for widget in (query, self):
+            for key, step in (("Down", 1), ("Up", -1)):
+                shortcut = QShortcut(QKeySequence(key), widget)
+                shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+                shortcut.activated.connect(lambda offset=step: self.move_template_selection(offset))
+
+    def move_template_selection(self, step):
+        item = self.currentItem()
+        if item is None:
+            return
+        adjacent_item = self.itemBelow if step > 0 else self.itemAbove
+        if step > 0 and item.childCount() and not item.isExpanded():
+            item.setExpanded(True)
+        candidate = adjacent_item(item)
+        while candidate is not None and candidate.data(0, TEMPLATE_ROLE) is None:
+            if candidate.childCount() and not candidate.isExpanded():
+                candidate.setExpanded(True)
+                candidate = candidate.child(0 if step > 0 else candidate.childCount() - 1)
+                break
+            candidate = adjacent_item(candidate)
+        if candidate is None:
+            candidate = self.template_at_edge(step)
+        if candidate is not None:
+            self.setCurrentItem(candidate)
+            self.scrollToItem(candidate)
+
+    def template_at_edge(self, step):
+        indexes = range(self.topLevelItemCount())
+        for index in indexes if step > 0 else reversed(indexes):
+            row = self.topLevelItem(index)
+            if row.data(0, TEMPLATE_ROLE) is not None:
+                return row
+            if row.childCount():
+                row.setExpanded(True)
+                return row.child(0 if step > 0 else row.childCount() - 1)
+        return None
 
     def zoom_by(self, step):
         level = max(-4, min(8, self.zoom_level + step))
@@ -1906,11 +1952,7 @@ class Search(QDialog):
         layout.addWidget(self.status)
         self.query.textChanged.connect(self.refresh)
         self.query.returnPressed.connect(self.activate_current)
-        for widget in (self.query, self.results):
-            for key, step in (("Down", 1), ("Up", -1)):
-                shortcut = QShortcut(QKeySequence(key), widget)
-                shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-                shortcut.activated.connect(lambda offset=step: self.move_result(offset))
+        self.results.enable_template_navigation(self.query)
         self.results.currentItemChanged.connect(self.show_selection)
         self.results.itemClicked.connect(self.toggle_folder)
         self.results.itemExpanded.connect(lambda item: self.folder_expansion_changed(item, True))
@@ -1952,24 +1994,6 @@ class Search(QDialog):
             else:
                 self.empty_message.setText("По этому запросу ничего не найдено")
             self.empty_action.setVisible(collection_empty)
-
-    def move_result(self, step):
-        item = self.results.currentItem()
-        if item is None:
-            return
-        adjacent_item = self.results.itemBelow if step > 0 else self.results.itemAbove
-        if step > 0 and item.childCount() and not item.isExpanded():
-            item.setExpanded(True)
-        candidate = adjacent_item(item)
-        while candidate is not None and candidate.data(0, TEMPLATE_ROLE) is None:
-            if candidate.childCount() and not candidate.isExpanded():
-                candidate.setExpanded(True)
-                candidate = candidate.child(0 if step > 0 else candidate.childCount() - 1)
-                break
-            candidate = adjacent_item(candidate)
-        if candidate is not None:
-            self.results.setCurrentItem(candidate)
-            self.results.scrollToItem(candidate)
 
     def show_template(self, template_id):
         self.status.hide()
@@ -2186,6 +2210,7 @@ class Home(QDialog):
         self.query.textChanged.connect(lambda: self.refresh(reset_selection=True))
         layout.addWidget(self.query)
         self.names = TemplateTree()
+        self.names.enable_template_navigation(self.query)
         self.names.setItemDelegate(SearchMatchDelegate(self.names, self.query))
         self.names.setAccessibleName("Все шаблоны")
         self.names.itemExpanded.connect(lambda item: self.remember_expansion(item, True))

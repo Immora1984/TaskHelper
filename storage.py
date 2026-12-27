@@ -14,6 +14,16 @@ ALL_FOLDERS = object()
 BACKUP_FILENAME = "TaskHelper-backup.json"
 BACKUP_PREVIOUS = "TaskHelper-backup-previous.json"
 BACKUP_OLDER = "TaskHelper-backup-older.json"
+ENGLISH_TO_RUSSIAN_KEYS = str.maketrans(
+    "qwertyuiop[]asdfghjkl;'zxcvbnm,.`{}:\"<>~",
+    "йцукенгшщзхъфывапролджэячсмитьбюёхъжэбюё",
+)
+
+
+def template_search_keys(query):
+    key = query.strip().casefold()
+    russian = key.translate(ENGLISH_TO_RUSSIAN_KEYS)
+    return (key, russian) if russian != key else (key,)
 
 
 class DuplicateName(ValueError):
@@ -142,12 +152,10 @@ class TemplateStore:
         return Template(*row) if row else None
 
     def tree_templates(self, query="", *, match_folder_names=True):
-        key = query.strip().casefold()
-        match = "instr(templates.name_key, ?) > 0"
-        parameters = (key,)
-        if match_folder_names:
-            match += " OR instr(folders.name_key, ?) > 0"
-            parameters += (key,)
+        keys = template_search_keys(query)
+        columns = ("templates.name_key", "folders.name_key") if match_folder_names else ("templates.name_key",)
+        match = " OR ".join(f"instr({column}, ?) > 0" for column in columns for _ in keys)
+        parameters = keys * len(columns)
         return [Template(*row) for row in self.db.execute(
             """SELECT templates.id, templates.name, folder_id FROM templates
                LEFT JOIN folders ON folders.id = folder_id
